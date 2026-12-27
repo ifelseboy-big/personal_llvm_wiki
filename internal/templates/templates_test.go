@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,32 +18,6 @@ import (
 	"llm-wiki/internal/templates"
 	"llm-wiki/internal/vault"
 )
-
-func TestPersonalTemplateMatchesDesignBaseline(t *testing.T) {
-	manifest, err := templates.LoadManifest("personal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, testFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate template test source")
-	}
-	repositoryRoot := filepath.Clean(filepath.Join(filepath.Dir(testFile), "..", ".."))
-	for _, relative := range append([]string{"template.toml"}, manifest.ManagedFiles...) {
-		embedded, err := templates.ReadFile("personal", relative)
-		if err != nil {
-			t.Fatalf("read embedded %s: %v", relative, err)
-		}
-		baselinePath := filepath.Join(repositoryRoot, "docs", "template-design", manifest.Name, filepath.FromSlash(relative))
-		baseline, err := os.ReadFile(baselinePath)
-		if err != nil {
-			t.Fatalf("read design baseline %s: %v", baselinePath, err)
-		}
-		if !bytes.Equal(embedded, baseline) {
-			t.Fatalf("embedded template %s differs from %s", relative, baselinePath)
-		}
-	}
-}
 
 func TestPersonalContentPackDeclaresOrthogonalDomainsTypesAndWorkflows(t *testing.T) {
 	initialized, err := vault.Init(vault.InitOptions{Path: filepath.Join(t.TempDir(), "wiki"), Name: "policy-test", Template: "personal"})

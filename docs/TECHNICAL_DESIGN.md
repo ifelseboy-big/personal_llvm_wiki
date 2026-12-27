@@ -24,18 +24,7 @@ Obsidian、Bases、Properties 与 wikilink 都是可选展示增强。CLI 不调
 2. Vault content pack：机器清单、分类、类型、字段规则、模板、Agent 路由与 Workflow。
 3. Skills：Codex 与 Claude Code 的 Add/Query 普通入口，路由到 Vault 契约并调用 CLI。
 
-```text
-cmd/llm-wiki -> internal/app
-internal/app -> config, document, governance, inbox, promote, index,
-                selfupdate, templates, skill, vault
-internal/governance -> config, document, fsutil
-internal/inbox -> config, document, fsutil, vault
-internal/promote -> config, document, fsutil, governance, inbox, vault
-internal/index -> config, document, fsutil, governance, sqlite3simple, vault
-internal/selfupdate -> standard library only
-```
-
-只有 `internal/index` 与 `internal/sqlite3simple` 依赖 SQLite。业务包不依赖 `internal/app`；稳定错误码、退出码、Cobra 和 stdout/stderr 映射只在 app 层。
+包依赖白名单与第三方依赖归属见仓库根 `AGENTS.md` 第 4 节，由架构测试强制。要点：只有 `internal/index` 与 `internal/sqlite3simple` 依赖 SQLite；业务包不依赖 `internal/app`；稳定错误码、退出码、Cobra 和 stdout/stderr 映射只在 app 层。
 
 Go Core 不得出现内容包中的 category、type、模板名、类型字段或状态值枚举。内置内容包可以通过 `embed.FS` 分发，但只能由通用 template manifest 和内容包策略发现。
 
@@ -132,7 +121,7 @@ lineage 每项保存 Inbox ID、发布时 payload hash、source 和 captured_at�
 
 通用治理执行器按内容包数据完成：type/category membership、公共和类型字段规则、H1、未解析模板标记、脚注完整性、稳定 ID 关系与 reciprocal 关系校验。未知用户属性必须在 draft、Promotion、索引、query/show 全链路往返保留。
 
-关系语义仅依赖稳定 Knowledge ID。路径、标题和 wikilink 不参与权威关系。生命周期评估按内容包声明生成 inactive、disputed、时间有效性和复核 warning；Core 不认识任何内容包状态值。
+关系语义仅依赖稳定 Knowledge ID。路径、标题和 wikilink 不参与权威关系。重复 ID、Knowledge 路径漂移或关系目标不一致必须失败，禁止猜测或自动修复。生命周期评估按内容包声明生成 inactive、disputed、时间有效性和复核 warning；Core 不认识任何内容包状态值。
 
 ## 7. Promotion
 
@@ -175,7 +164,7 @@ Apply 在实例独占写锁内重新验证 state/plan、内容包 identity 与�
 prepared -> files_committed -> complete
 ```
 
-prepared 恢复只在当前文件等于 backup 或 new hash 时回滚；外部漂移拒绝恢复。files_committed 恢复以已提交文件为准，校验全部 new hash，重建索引后 complete。索引失败不会回滚 Knowledge 或 processed 状态。
+任何新的实例写操作开始前必须先恢复或拒绝未完成事务。恢复以文件为准，禁止用 SQLite 覆盖事实文件。prepared 恢复只在当前文件等于 backup 或 new hash 时回滚；外部漂移拒绝恢复。files_committed 恢复以已提交文件为准，校验全部 new hash，重建索引后 complete。索引失败不会回滚 Knowledge 或 processed 状态。
 
 `promote apply` 的 JSON 结果返回 `transaction_state`。dry-run 为 `preview`；事实文件提交后为 `files_committed`；索引更新与 journal 完成后为 `complete`。调用方必须保留 warning，禁止把 `files_committed` 报告为全流程完成。
 
@@ -198,7 +187,7 @@ Query 流程：
 5. 校验 ID、规范路径、file hash、content hash、chunk hash、行边界与当前内容包策略；
 6. 返回证据、完整 Knowledge metadata 和通用生命周期评估。
 
-Query 不自动更新索引。Inbox 永远不进入上述扫描或候选流程。
+索引快照与 Knowledge 不一致时 Query 失败，不自动更新或修复索引。Inbox 永远不进入上述扫描或候选流程。
 
 ## 9. CLI、模板与 Workflow
 
@@ -214,7 +203,7 @@ template list|show|create|upgrade
 skill status|install|update|uninstall
 ```
 
-JSON stdout 恰好一个对象；warnings 与 affected_files 永远是数组。诊断写 stderr。JSON 自动关闭颜色与交互。dry-run 不创建 Vault、锁、Promotion、事务、索引、注册或 Skill 文件。
+JSON stdout 恰好一个对象；warnings 与 affected_files 永远是数组。诊断写 stderr。JSON 自动关闭颜色与交互。`--no-interactive` 不等待任何输入；只有显式 `inbox add -` 读取 stdin。dry-run 不写文件，不创建 Vault、锁、Promotion、事务、索引、注册或 Skill 文件；预览与真实执行复用同一目标解析逻辑。
 
 `update` 是独立的 CLI 自升级用例，不解析或写入 Vault。它定位并解析当前真实可执行文件，限定 macOS/Linux 与 `llm-wiki` 文件名，通过受限 HTTPS 请求下载公开 `main` 的 `install.sh`，限制响应大小并校验 shell 入口和 NUL，然后在 `0700` 临时目录执行。安装器失败时现有二进制保持不变；成功后必须再次执行目标二进制并校验语义版本。JSON 返回 `check|current|updated`、前后版本、规范路径和 dry-run；dry-run 不访问网络或创建临时文件。
 

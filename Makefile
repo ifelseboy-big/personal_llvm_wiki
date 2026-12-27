@@ -39,8 +39,7 @@ schema-check:
 	jq empty schemas/*.json
 
 agents-check:
-	$(CGO_ENV) go test -tags "$(GO_TAGS)" ./tests/architecture
-	$(CGO_ENV) go test -tags "$(GO_TAGS)" ./internal/templates -run '^TestPersonalTemplateMatchesDesignBaseline$$'
+	$(CGO_ENV) go test -count=1 -tags "$(GO_TAGS)" ./tests/architecture
 	git diff --check
 
 mod-verify:
@@ -56,4 +55,4 @@ benchmark-index:
 	$(CGO_ENV) go test -tags "$(GO_TAGS)" -run '^$$' -bench '^BenchmarkSearchScale$$' -benchmem -benchtime=3x ./internal/index
 
 clean:
-	go clean
+	rm -f "$(BUILD_OUTPUT)" coverage.out

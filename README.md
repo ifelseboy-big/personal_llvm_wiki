@@ -210,4 +210,4 @@ Codex 的个人目录为 `~/.agents/skills`，Claude Code 按官方 Agent Skills
 - 私有目录默认 `0700`，受管文件默认 `0600`。
 - 中断事务按 `prepared -> files_committed -> complete` 恢复；SQLite 不覆盖 Markdown。
 
-架构与恢复细节见 [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md)。
+架构与恢复细节见 [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md)，内置 personal 内容包的设计与编写要求见 [docs/PERSONAL_CONTENT_PACK.md](docs/PERSONAL_CONTENT_PACK.md)，仓库工程规范见 [AGENTS.md](AGENTS.md)。

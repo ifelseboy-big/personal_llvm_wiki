@@ -1,8 +1,17 @@
-# personal 内容包契约
+# personal 内容包设计
+
+personal 是数据驱动的 Vault 内容包，不是 Go Core 中的产品分支。源文件只有一份，位于 `resources/vault-templates/personal/`，构建时嵌入二进制。本文记录设计意图与编写要求，不复制分类、类型或字段枚举。
+
+## 定位
+
+- 四个 category 表示需求开发、个人学习、配置信息和业务知识领域。
+- 六个 type 按读者用途组织文档，category 与 type 正交；需求、方案和选择理由不强制分篇，个人操作与多人流程共用步骤结构，概念解释与学习所得共用知识笔记。
+- Capture、Organize、Publish、Maintain、Query 五个 Workflow 负责语义工作，CLI 负责安全边界。每个 Workflow 固定 Vault root、使用可复制执行的 JSON/no-interactive 命令，并定义授权与失败停止条件。
+- 新增或修改分类、类型、字段、模板和 Workflow 只改内容包数据，不改 Go。
 
 ## 目录与所有权
 
-`template.toml` 的 `managed_files` 是唯一受管清单，`content_pack` 指向机器策略。resources 与本目录中的同路径文件必须同字节。
+`template.toml` 的 `managed_files` 是唯一受管清单，`content_pack` 指向机器策略。
 
 安装或升级可以写受管策略、规则、模板、Workflow、说明和可选视图，但不得写入 `inbox/` 或 `knowledge/`。冲突通过安装基线识别，不覆盖用户修改。
 
@@ -34,7 +43,7 @@ Markdown 规则只能解释如何使用该文件，不维护第二份枚举。Co
 
 ## Agent Workflow
 
-Vault `AGENTS.md` 必须根据机器策略路由，并把解析出的 Vault root 显式传给后续所有 CLI 命令。Capture 完整保存原始输入并正确处理 stdin/batch；Organize 从 `inbox show` 返回的规范路径读取 payload、用 CLI 返回的哈希构造 manifest，并选择正交 category/type；Publish 运行 plan/diff、展示完整冻结计划并停止，明确批准后才 apply；Maintain 检查阶段零写入，处理阶段先 Capture 维护依据并只通过 Promotion 改事实；Query 只使用 CLI 回读验证后的 Knowledge。
+Vault `AGENTS.md` 必须根据机器策略路由，并把解析出的 Vault root 显式传给后续所有 CLI 命令。Capture 完整保存原始输入并正确处理 stdin/batch；Organize 从 `inbox show` 返回的规范路径读取 payload、用 CLI 返回的哈希构造 manifest，并选择正交 category/type；Publish 运行 plan/diff、展示完整冻结计划并停止，明确批准后才 apply；Maintain 检查阶段零写入，处理阶段先 Capture 维护依据并只通过 Promotion 改事实，reciprocal 关系变更在同一 Promotion 内闭合；Query 只使用 CLI 回读验证后的 Knowledge。
 
 `template create` 返回 CLI 生成的 `proposed_knowledge_id`，供同一 Promotion 中的新建目标和 reciprocal 关系使用。`promote apply` 返回事务状态；Agent 不得隐藏 `files_committed`、索引失败或恢复 warning。
 

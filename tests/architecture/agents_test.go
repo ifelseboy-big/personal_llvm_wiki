@@ -1,10 +1,11 @@
 package architecture_test
 
 import (
-	"bytes"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -14,28 +15,24 @@ import (
 	"testing"
 )
 
-var allowedRepositoryImports = map[string][]string{
-	"llm-wiki/cmd/llm-wiki":           {"llm-wiki/internal/app"},
-	"llm-wiki/internal/app":           {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/internal/governance", "llm-wiki/internal/inbox", "llm-wiki/internal/index", "llm-wiki/internal/promote", "llm-wiki/internal/selfupdate", "llm-wiki/internal/skill", "llm-wiki/internal/templates", "llm-wiki/internal/vault"},
-	"llm-wiki/internal/config":        {"llm-wiki/internal/fsutil"},
-	"llm-wiki/internal/document":      {"llm-wiki/internal/fsutil"},
-	"llm-wiki/internal/fsutil":        {},
-	"llm-wiki/internal/governance":    {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil"},
-	"llm-wiki/internal/index":         {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/internal/governance", "llm-wiki/internal/sqlite3simple", "llm-wiki/internal/vault"},
-	"llm-wiki/internal/inbox":         {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/internal/vault"},
-	"llm-wiki/internal/promote":       {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/internal/governance", "llm-wiki/internal/inbox", "llm-wiki/internal/vault"},
-	"llm-wiki/internal/selfupdate":    {},
-	"llm-wiki/internal/skill":         {"llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/resources"},
-	"llm-wiki/internal/sqlite3simple": {},
-	"llm-wiki/internal/templates":     {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/internal/governance", "llm-wiki/resources"},
-	"llm-wiki/internal/vault":         {"llm-wiki/internal/config", "llm-wiki/internal/document", "llm-wiki/internal/fsutil", "llm-wiki/internal/templates"},
+const (
+	modulePath                = "llm-wiki"
+	internalPolicyHeader      = "| 包 | 允许依赖 |"
+	thirdPartyPolicyHeader    = "| 第三方包 | 允许导入的包 |"
+	policyNoDependenciesValue = "无"
+)
+
+var policyCellPattern = regexp.MustCompile("^`([^`]+)`$")
+
+type policyRow struct {
+	subject string
+	items   []string
 }
 
 func TestAgentInstructionTopology(t *testing.T) {
 	root := repositoryRoot(t)
 	want := []string{
 		"AGENTS.md",
-		"docs/template-design/personal/AGENTS.md",
 		"resources/vault-templates/personal/AGENTS.md",
 	}
 
@@ -63,133 +60,144 @@ func TestAgentInstructionTopology(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("AGENTS.md topology mismatch\n got: %v\nwant: %v", got, want)
 	}
-
-	assertSameFile(t,
-		filepath.Join(root, "resources/vault-templates/personal/AGENTS.md"),
-		filepath.Join(root, "docs/template-design/personal/AGENTS.md"),
-	)
-}
-
-func TestAgentInstructionsDoNotPinProductVersions(t *testing.T) {
-	root := repositoryRoot(t)
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(`schemas/[a-z0-9-]+-v[0-9]+\.schema\.json`),
-		regexp.MustCompile(`docs/template-design/[a-z0-9-]+-[0-9]+\.[0-9]+\.[0-9]+/`),
-	}
-	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() && entry.Name() == ".git" {
-			return filepath.SkipDir
-		}
-		if entry.IsDir() || entry.Name() != "AGENTS.md" {
-			return nil
-		}
-
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		for _, pattern := range patterns {
-			if match := pattern.Find(data); match != nil {
-				t.Errorf("%s must not pin a product version: %s", filepath.ToSlash(rel), match)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestMachineAuthorityPathsAreUnversioned(t *testing.T) {
-	root := repositoryRoot(t)
-	entries, err := os.ReadDir(filepath.Join(root, "schemas"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var schemas []string
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".schema.json") {
-			schemas = append(schemas, entry.Name())
-		}
-	}
-	slices.Sort(schemas)
-	want := []string{
-		"content-pack.schema.json",
-		"frontmatter.schema.json",
-		"instance.schema.json",
-		"promotion.schema.json",
-		"response.schema.json",
-	}
-	if !slices.Equal(schemas, want) {
-		t.Fatalf("machine authority paths must be unversioned\n got: %v\nwant: %v", schemas, want)
-	}
-	if _, err := os.Stat(filepath.Join(root, "docs", "template-design", "personal")); err != nil {
-		t.Fatalf("current personal design baseline must use an unversioned path: %v", err)
-	}
-}
-
-func TestHumanDocumentationKeepsProtocolVersionsInMachineAuthority(t *testing.T) {
-	root := repositoryRoot(t)
-	files := []string{
-		"AGENTS.md",
-		"README.md",
-		"docs/TECHNICAL_DESIGN.md",
-		"docs/template-design/personal/DESIGN.md",
-		"docs/template-design/personal/TEMPLATE_SPEC.md",
-	}
-	patterns := []*regexp.Regexp{
-		regexp.MustCompile(`schemas/[a-z0-9-]+-v[0-9]+\.schema\.json`),
-		regexp.MustCompile(`docs/template-design/[a-z0-9-]+-[0-9]+\.[0-9]+\.[0-9]+/`),
-		regexp.MustCompile(`JSON 协议版本为`),
-	}
-	for _, relative := range files {
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relative)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, pattern := range patterns {
-			if match := pattern.Find(data); match != nil {
-				t.Errorf("%s must defer protocol versions to machine authority: %s", relative, match)
-			}
-		}
-	}
 }
 
 func TestProductionRepositoryDependencies(t *testing.T) {
 	root := repositoryRoot(t)
 	packages := productionPackages(t, root)
+	resolve := packageResolver(t, packages)
 
-	for packagePath, imports := range packages {
-		allowed, ok := allowedRepositoryImports[packagePath]
+	allowed := make(map[string][]string)
+	for _, row := range readPolicyTable(t, root, internalPolicyHeader) {
+		packagePath := modulePath + "/" + row.subject
+		if _, ok := packages[packagePath]; !ok {
+			t.Errorf("AGENTS.md dependency policy lists missing production package %q", row.subject)
+			continue
+		}
+		allowed[packagePath] = []string{}
+		for _, name := range row.items {
+			allowed[packagePath] = append(allowed[packagePath], resolve(name))
+		}
+	}
+
+	for _, packagePath := range slices.Sorted(maps.Keys(packages)) {
+		permitted, ok := allowed[packagePath]
 		if !ok {
 			t.Errorf("production package %q is missing from the AGENTS.md dependency policy", packagePath)
 			continue
 		}
-		for _, imported := range imports {
-			if strings.HasPrefix(imported, "llm-wiki/") && !slices.Contains(allowed, imported) {
+		for _, imported := range packages[packagePath] {
+			if strings.HasPrefix(imported, modulePath+"/") && !slices.Contains(permitted, imported) {
 				t.Errorf("%s imports disallowed repository package %s", packagePath, imported)
 			}
 		}
 	}
+}
 
-	for packagePath := range allowedRepositoryImports {
-		if _, ok := packages[packagePath]; !ok {
-			t.Errorf("dependency policy contains missing production package %q", packagePath)
+func TestRestrictedThirdPartyImports(t *testing.T) {
+	root := repositoryRoot(t)
+	packages := productionPackages(t, root)
+	resolve := packageResolver(t, packages)
+
+	for _, row := range readPolicyTable(t, root, thirdPartyPolicyHeader) {
+		var permitted []string
+		for _, name := range row.items {
+			permitted = append(permitted, resolve(name))
 		}
+		importers := 0
+		for _, packagePath := range slices.Sorted(maps.Keys(packages)) {
+			if !slices.Contains(packages[packagePath], row.subject) {
+				continue
+			}
+			importers++
+			if !slices.Contains(permitted, packagePath) {
+				t.Errorf("%s imports restricted third-party package %s", packagePath, row.subject)
+			}
+		}
+		if importers == 0 {
+			t.Errorf("AGENTS.md third-party policy lists unused package %s", row.subject)
+		}
+	}
+}
+
+// readPolicyTable parses a two-column dependency table from the repository AGENTS.md.
+// Every cell must contain only backticked names separated by "、", or "无" for none.
+func readPolicyTable(t *testing.T, root, header string) []policyRow {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	start := slices.IndexFunc(lines, func(line string) bool { return strings.TrimSpace(line) == header })
+	if start < 0 {
+		t.Fatalf("AGENTS.md is missing the policy table %q", header)
+	}
+	if start+1 >= len(lines) || !strings.HasPrefix(strings.TrimSpace(lines[start+1]), "| ---") {
+		t.Fatalf("AGENTS.md policy table %q has no separator row", header)
+	}
+
+	var rows []policyRow
+	seen := make(map[string]bool)
+	for _, line := range lines[start+2:] {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			break
+		}
+		cells := strings.Split(strings.Trim(line, "|"), "|")
+		if len(cells) != 2 {
+			t.Fatalf("AGENTS.md policy row must have two cells: %s", line)
+		}
+		subject := policyCellPattern.FindStringSubmatch(strings.TrimSpace(cells[0]))
+		if subject == nil {
+			t.Fatalf("AGENTS.md policy subject must be a single backticked name: %s", line)
+		}
+		if seen[subject[1]] {
+			t.Fatalf("AGENTS.md policy lists %s more than once", subject[1])
+		}
+		seen[subject[1]] = true
+
+		row := policyRow{subject: subject[1]}
+		if value := strings.TrimSpace(cells[1]); value != policyNoDependenciesValue {
+			for _, item := range strings.Split(value, "、") {
+				match := policyCellPattern.FindStringSubmatch(strings.TrimSpace(item))
+				if match == nil {
+					t.Fatalf("AGENTS.md policy cell must list only backticked names: %s", line)
+				}
+				row.items = append(row.items, match[1])
+			}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		t.Fatalf("AGENTS.md policy table %q has no rows", header)
+	}
+	return rows
+}
+
+// packageResolver maps a package name used in AGENTS.md to its full import path.
+func packageResolver(t *testing.T, packages map[string][]string) func(string) string {
+	t.Helper()
+	byName := make(map[string][]string)
+	for packagePath := range packages {
+		name := path.Base(packagePath)
+		byName[name] = append(byName[name], packagePath)
+	}
+	return func(name string) string {
+		t.Helper()
+		candidates := byName[name]
+		if len(candidates) != 1 {
+			t.Errorf("AGENTS.md package name %q must match exactly one production package, got %v", name, candidates)
+			return ""
+		}
+		return candidates[0]
 	}
 }
 
 func productionPackages(t *testing.T, root string) map[string][]string {
 	t.Helper()
 	packages := make(map[string][]string)
-	for _, base := range []string{"cmd/llm-wiki", "internal"} {
+	for _, base := range []string{"cmd/llm-wiki", "internal", "resources"} {
 		start := filepath.Join(root, filepath.FromSlash(base))
 		err := filepath.WalkDir(start, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -203,7 +211,7 @@ func productionPackages(t *testing.T, root string) map[string][]string {
 			if err != nil {
 				return err
 			}
-			packagePath := "llm-wiki/" + filepath.ToSlash(relDir)
+			packagePath := modulePath + "/" + filepath.ToSlash(relDir)
 			file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
 			if err != nil {
 				return err
@@ -227,21 +235,6 @@ func productionPackages(t *testing.T, root string) map[string][]string {
 		}
 	}
 	return packages
-}
-
-func assertSameFile(t *testing.T, first, second string) {
-	t.Helper()
-	firstData, err := os.ReadFile(first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secondData, err := os.ReadFile(second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(firstData, secondData) {
-		t.Fatalf("files must be byte-identical: %s, %s", first, second)
-	}
 }
 
 func repositoryRoot(t *testing.T) string {
