@@ -95,7 +95,8 @@ func TestUpdateKeepsPathAndHistoryAndMergesSources(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	second := addInbox(t, cfg, "second.bin", []byte{9})
+	// A NUL byte keeps the input binary on every platform's MIME table.
+	second := addInbox(t, cfg, "second.bin", []byte{0, 9})
 	updated := strings.Replace(validDraft, "type: note", "id: "+id+"\ntype: note\ninbox_ids: ["+second.ID+"]", 1)
 	updated = strings.Replace(updated, "The IR decouples front ends from back ends.", "The IR decouples front ends, optimizers, and back ends.", 1)
 	draft := writeDraft(t, updated)
