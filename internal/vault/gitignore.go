@@ -22,7 +22,6 @@ var gitIgnorePatterns = []string{
 	".llm-wiki/locks/",
 	".llm-wiki/logs/",
 	".llm-wiki/cache/",
-	".llm-wiki/transactions/",
 }
 
 type gitIgnorePlan struct {

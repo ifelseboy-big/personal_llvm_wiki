@@ -63,8 +63,6 @@ type Added struct {
 	ItemPath    string `json:"item_path"`
 	IndexPath   string `json:"-"`
 	PayloadPath string `json:"payload_path"`
-	ItemHash    string `json:"item_hash"`
-	PayloadHash string `json:"payload_hash"`
 	MediaType   string `json:"media_type"`
 	Bytes       int64  `json:"bytes"`
 }
@@ -83,7 +81,6 @@ type CleanOptions struct {
 	Processed bool
 	Yes       bool
 	DryRun    bool
-	Now       time.Time
 }
 
 type CleanResult struct {
@@ -144,7 +141,7 @@ func Add(cfg *config.Instance, opts AddOptions) ([]Added, error) {
 	if opts.DryRun {
 		return addedResults(preparedItems), nil
 	}
-	if err := commit(cfg, preparedItems, opts.Now); err != nil {
+	if err := commit(cfg, preparedItems); err != nil {
 		return nil, err
 	}
 	return addedResults(preparedItems), nil
@@ -254,8 +251,8 @@ func prepare(cfg *config.Instance, opts AddOptions, item BatchItem, reserved map
 		if err != nil {
 			return prepared{}, fmt.Errorf("parse input note: %w", err)
 		}
-		if noteMeta.ID != "" || noteMeta.SchemaVersion != 0 {
-			return prepared{}, errors.New("capture input must not contain managed identity or schema fields")
+		if noteMeta.ID != "" {
+			return prepared{}, errors.New("capture input must not contain a managed id")
 		}
 		if item.Title == "" {
 			item.Title = noteMeta.Title
@@ -287,13 +284,12 @@ func prepare(cfg *config.Instance, opts AddOptions, item BatchItem, reserved map
 		return prepared{}, err
 	}
 	meta := document.Metadata{
-		SchemaVersion: document.CurrentSchema, ID: id, Title: item.Title, Status: "pending", Source: item.Source,
+		ID: id, Title: item.Title, Status: "pending", Source: item.Source,
 		CapturedAt: opts.Now.Format(time.RFC3339), MediaType: mediaType, OriginalName: original,
 		Tags: noteMeta.Tags, Aliases: noteMeta.Aliases, Extra: noteMeta.Extra,
 	}
 	files := map[string][]byte{}
 	payloadRel := itemRel
-	payloadHash := ""
 	if !inline {
 		payloadRel, err = availablePath(cfg, filepath.Join(topicRel, AttachmentsDir), readableName(original), reserved)
 		if err != nil {
@@ -305,7 +301,6 @@ func prepare(cfg *config.Instance, opts AddOptions, item BatchItem, reserved map
 		}
 		meta.Payload = filepath.ToSlash(payloadLocal)
 		files[payloadRel] = payload
-		payloadHash = document.HashBytes(payload)
 		if len(body) == 0 {
 			body = []byte(fmt.Sprintf("# %s\n\n[%s](<%s>)\n", item.Title, original, meta.Payload))
 		}
@@ -318,12 +313,9 @@ func prepare(cfg *config.Instance, opts AddOptions, item BatchItem, reserved map
 		return prepared{}, errors.New("inbox note exceeds Markdown size limit")
 	}
 	files[itemRel] = itemBytes
-	if inline {
-		payloadHash = document.HashBytes(document.NormalizeMarkdownBody(body))
-	}
 	return prepared{files: files, topic: topicRel, title: item.Title, original: original, summary: item.Summary, result: Added{
 		ID: id, Status: "pending", ItemPath: filepath.ToSlash(itemRel), PayloadPath: filepath.ToSlash(payloadRel),
-		ItemHash: document.HashBytes(itemBytes), PayloadHash: payloadHash, MediaType: mediaType, Bytes: int64(len(payload)),
+		MediaType: mediaType, Bytes: int64(len(payload)),
 	}}, nil
 }
 
@@ -451,16 +443,9 @@ func availableDirectory(cfg *config.Instance, dir, name string, reserved map[str
 	}
 }
 
-func commit(cfg *config.Instance, items []prepared, now time.Time) error {
-	opID, err := document.NewID("op", now)
+func commit(cfg *config.Instance, items []prepared) error {
+	txnRoot, err := stagingDir(cfg, "inbox-add-")
 	if err != nil {
-		return err
-	}
-	txnRoot := filepath.Join(cfg.RuntimeDir(), "transactions", opID+"-inbox-add")
-	if err := fsutil.EnsureNoSymlinkPath(cfg.Root, txnRoot); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(txnRoot, 0o700); err != nil {
 		return err
 	}
 	defer os.RemoveAll(txnRoot)
@@ -584,15 +569,15 @@ func List(cfg *config.Instance, status string) ([]*document.Document, []error) {
 		if errors.Is(err, document.ErrFrontmatterRequired) {
 			return nil
 		}
-		if err == nil && doc.Metadata.ID == "" && doc.Metadata.SchemaVersion == 0 {
+		if err == nil && doc.Metadata.ID == "" {
 			return nil
 		}
 		if err == nil {
-			err = doc.Validate("inbox", false)
+			err = doc.Validate("inbox")
 		}
 		if err == nil {
 			if prior, exists := seen[doc.Metadata.ID]; exists {
-				err = fmt.Errorf("duplicate inbox id %s: %s and %s", doc.Metadata.ID, prior, path)
+				err = &DuplicateIDError{ID: doc.Metadata.ID, First: prior, Second: path}
 			}
 			seen[doc.Metadata.ID] = path
 		}
@@ -641,24 +626,13 @@ func PayloadPath(cfg *config.Instance, doc *document.Document) (string, error) {
 	return path, nil
 }
 
-// Snapshot computes current hashes without persisting or comparing capture-time
-// hashes. Only Promotion keeps these values as a baseline that must not drift.
-func Snapshot(cfg *config.Instance, doc *document.Document) error {
-	path, err := PayloadPath(cfg, doc)
-	if err != nil {
-		return err
-	}
-	doc.PayloadPath = path
-	if doc.Metadata.Payload == "" {
-		doc.PayloadHash = document.HashBytes(document.NormalizeMarkdownBody(doc.Body))
-		return nil
-	}
-	data, err := readRegularLimited(path, cfg.Security.MaxInputBytes, true)
-	if err != nil {
-		return err
-	}
-	doc.PayloadHash = document.HashBytes(data)
-	return nil
+// DuplicateIDError reports two Inbox notes that claim the same id.
+type DuplicateIDError struct {
+	ID, First, Second string
+}
+
+func (e *DuplicateIDError) Error() string {
+	return fmt.Sprintf("duplicate inbox id %s: %s and %s", e.ID, e.First, e.Second)
 }
 
 func Show(cfg *config.Instance, id string) (*document.Document, error) {
@@ -666,16 +640,28 @@ func Show(cfg *config.Instance, id string) (*document.Document, error) {
 		return nil, errors.New("invalid inbox id")
 	}
 	docs, problems := List(cfg, "")
-	if len(problems) > 0 {
-		return nil, problems[0]
+	for _, problem := range problems {
+		var duplicate *DuplicateIDError
+		if errors.As(problem, &duplicate) && duplicate.ID == id {
+			return nil, problem
+		}
 	}
 	for _, doc := range docs {
 		if doc.Metadata.ID == id {
-			if err := Snapshot(cfg, doc); err != nil {
+			path, err := PayloadPath(cfg, doc)
+			if err != nil {
 				return nil, err
 			}
+			if err := checkRegular(path, cfg.Security.MaxInputBytes); err != nil {
+				return nil, err
+			}
+			doc.PayloadPath = path
 			return doc, nil
 		}
+	}
+	if len(problems) > 0 {
+		// An unreadable note may be the one asked for; report both facts.
+		return nil, fmt.Errorf("inbox %s: %w (%d unreadable file(s), first: %w)", id, os.ErrNotExist, len(problems), problems[0])
 	}
 	return nil, os.ErrNotExist
 }
@@ -689,9 +675,6 @@ func Clean(cfg *config.Instance, opts CleanOptions) (*CleanResult, error) {
 	}
 	if !opts.Processed && len(opts.IDs) == 0 {
 		return nil, errors.New("explicit inbox ids or --processed is required")
-	}
-	if opts.Now.IsZero() {
-		opts.Now = time.Now()
 	}
 	if !opts.DryRun && !opts.Yes {
 		return nil, errors.New("inbox clean requires --yes")
@@ -754,12 +737,8 @@ func Clean(cfg *config.Instance, opts CleanOptions) (*CleanResult, error) {
 	if opts.DryRun || len(ids) == 0 {
 		return result, nil
 	}
-	opID, err := document.NewID("op", opts.Now)
+	trash, err := stagingDir(cfg, "inbox-clean-")
 	if err != nil {
-		return nil, err
-	}
-	trash := filepath.Join(cfg.RuntimeDir(), "transactions", opID+"-inbox-clean")
-	if err := os.MkdirAll(trash, 0o700); err != nil {
 		return nil, err
 	}
 	moved := []string{}
@@ -778,6 +757,35 @@ func Clean(cfg *config.Instance, opts CleanOptions) (*CleanResult, error) {
 	}
 	result.Deleted = len(ids)
 	return result, nil
+}
+
+// stagingDir creates a private same-filesystem directory for staged renames.
+func stagingDir(cfg *config.Instance, prefix string) (string, error) {
+	if err := fsutil.EnsureNoSymlinkPath(cfg.Root, cfg.RuntimeDir()); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(cfg.RuntimeDir(), 0o700); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(cfg.RuntimeDir(), prefix)
+}
+
+// checkRegular rejects symlinks, non-regular files, hardlinks, and oversized files.
+func checkRegular(path string, limit int64) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("input is not a regular non-symlink file: %s", path)
+	}
+	if err := fsutil.EnsureSingleLink(path); err != nil {
+		return err
+	}
+	if info.Size() > limit {
+		return fmt.Errorf("input exceeds %d byte limit: %s", limit, path)
+	}
+	return nil
 }
 
 func readRegularLimited(path string, limit int64, rejectHardlink bool) ([]byte, error) {

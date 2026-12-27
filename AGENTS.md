@@ -17,7 +17,7 @@
 | 范围 | 权威文件 |
 | --- | --- |
 | 产品入口与命令面 | `README.md` |
-| 架构、数据与写入边界、事务、索引、CLI 约定、版本策略 | `docs/TECHNICAL_DESIGN.md` |
+| 架构、数据与写入边界、发布、索引、CLI 约定、版本策略 | `docs/TECHNICAL_DESIGN.md` |
 | 序列化与机器协议 | `schemas/*.schema.json` |
 | personal 内容包设计与编写要求 | `docs/PERSONAL_CONTENT_PACK.md` |
 | personal 内容包文件清单与机器策略 | `resources/vault-templates/personal/` 下的 `template.toml`、`content-pack.json` |
@@ -56,9 +56,9 @@
 | `internal/skill` | `document`、`fsutil`、`resources` |
 | `internal/vault` | `config`、`document`、`fsutil`、`templates` |
 | `internal/inbox` | `config`、`document`、`fsutil`、`vault` |
-| `internal/promote` | `config`、`document`、`fsutil`、`governance`、`inbox`、`vault` |
+| `internal/publish` | `config`、`document`、`fsutil`、`governance`、`inbox`、`vault` |
 | `internal/index` | `config`、`document`、`fsutil`、`governance`、`sqlite3simple`、`vault` |
-| `internal/app` | `config`、`document`、`fsutil`、`governance`、`inbox`、`index`、`promote`、`selfupdate`、`skill`、`templates`、`vault` |
+| `internal/app` | `config`、`document`、`fsutil`、`governance`、`inbox`、`index`、`publish`、`selfupdate`、`skill`、`templates`、`vault` |
 
 ### 4.2 受限第三方包
 
@@ -92,7 +92,7 @@
 - 删除与覆盖只作用于已解析、已校验的具体路径。
 - 日志和错误 details 禁止记录正文、密钥、token 或完整查询。
 
-各数据层的唯一写入者、事务状态机和恢复规则见 `docs/TECHNICAL_DESIGN.md`；改变这些行为必须先改设计文档。
+各数据层的写入者、发布规则和历史版本见 `docs/TECHNICAL_DESIGN.md`；改变这些行为必须先改设计文档。
 
 ## 7. 测试
 
@@ -107,8 +107,8 @@
 | --- | --- |
 | 命令、参数、错误码、退出码、JSON 字段 | `internal/app`、`README.md`、`schemas/response.schema.json`、协议测试、e2e |
 | instance 配置 | `internal/config`、`schemas/instance.schema.json`、技术设计、配置测试 |
-| frontmatter 或通用治理执行器 | `internal/document`、`internal/governance`、`schemas/frontmatter.schema.json`、`schemas/content-pack.schema.json`、内容包设计、promote/query/index 测试 |
-| Promotion 格式 | `internal/promote`、`schemas/promotion.schema.json`、事务与 e2e 测试 |
+| frontmatter 或通用治理执行器 | `internal/document`、`internal/governance`、`schemas/frontmatter.schema.json`、`schemas/content-pack.schema.json`、内容包设计、publish/query/index 测试 |
+| 发布流程（预览、写入、历史版本） | `internal/publish`、技术设计、publish 与 e2e 测试 |
 | 索引 schema、planner、tokenizer | 版本常量、重建判定、召回/排序/漂移测试 |
 | personal 内容包 | `template.toml` 清单与版本、`content-pack.json`、init/upgrade/e2e 测试 |
 | 嵌入 Skill | Skill 版本、frontmatter、client 目标、安装/更新/卸载测试 |
@@ -129,7 +129,7 @@ git diff --check
 
 | 风险范围 | 追加验收 |
 | --- | --- |
-| 路径、写入、inbox、promote、事务 | 拒绝路径、零写入、锁冲突与恢复测试；`make test-race` |
+| 路径、写入、inbox、publish | 拒绝路径、零写入、锁冲突测试；`make test-race` |
 | index、query、tokenizer | 召回、稳定排序、漂移与删除重建测试；`make build` |
 | 内容包、governance、Schema | `make schema-check`；init/upgrade/e2e 测试 |
 | 构建、自升级、安装器、依赖 | `make installer-check`、`make mod-verify`、`make test-race`；`make build` 后用 `make install INSTALL_DIR=<临时目录>` 做 `--version` smoke |

@@ -1,13 +1,13 @@
 # llm-wiki
 
-`llm-wiki` 是内容无关、本地优先、AI 辅助整理、人工确认沉淀的知识库安全内核。它不调用模型；它负责文件安全、Schema、声明式策略校验、哈希、冻结审阅、事务恢复和 Knowledge 检索。
+`llm-wiki` 是本地优先的个人知识库工具：AI 负责整理，人负责确认。它只追求两件事：资料保存好；AI 读得懂、找得到。CLI 不调用模型，只负责安全写入、检索和格式提示。
 
 ```text
-用户输入 -> Add Skill -> inbox/ -> Vault 内整理 -> Promotion 审阅
-         -> promote apply -> knowledge/ -> 可重建 SQLite 索引
+用户输入 -> Add Skill -> inbox/ -> AI 整理成草稿 -> publish --dry-run 预览
+         -> 人确认 -> publish -> knowledge/ -> 自动刷新的 SQLite 索引
 ```
 
-`knowledge/` 中由 `promote apply` 写入的 Markdown 是唯一可信事实源。`inbox/` 是可清理的临时工作区，不进入查询。Obsidian 是可选展示工具，不是运行依赖。
+唯一的硬规则：进入 `knowledge/` 的内容必须经过人确认。`knowledge/` 中的 Markdown 是唯一事实源，人可以直接编辑；`inbox/` 是可清理的临时工作区，不进入查询。内容包规则只产生 warning，不阻止读写。Obsidian 是可选的查看工具，不是运行依赖。
 
 category、type、类型字段、模板和 Agent Workflow 全部来自 Vault 的 `content-pack.json`。新增或修改这些内容不需要改 Go。内置 `personal` 内容包提供四个正交领域（需求开发、个人学习、配置信息、业务知识）和六种文档用途；该 JSON 是当前值域的唯一机器权威来源。
 
@@ -88,8 +88,8 @@ make vet
 ```text
 init, locate, status, doctor, update
 inbox add|list|show|clean
-promote plan|diff|apply|reject
-query, show
+publish
+query, show, list
 index status|update|rebuild
 template list|show|create|upgrade
 skill status|install|update|uninstall
@@ -111,13 +111,13 @@ Inbox 是可编辑的临时工作区。每次添加新主题创建 `inbox/YYYY-M
 
 文本和 Markdown 默认直接成为 `docs/<原文件名>.md` 的笔记正文，无须先写摘要。PDF 等二进制材料复制到同一主题的 `attachments/`，由笔记的 `payload` 引用；没有附件就不创建该目录。显式 `--note-file` 可额外提供初步整理并保留输入附件。`payload` 相对笔记所在目录，例如 `../attachments/article.pdf`；移动笔记或附件后需同步修改引用，路径规范化后必须仍在 Inbox 内。`attachments/` 和已有条目中的 `payload/` 专门保存原始材料，不扫描为登记笔记。
 
-正文、标题、用户属性和附件可以直接编辑；无需维护正文或附件哈希。ID、Schema 与发布状态属于系统元数据。直接放入的未登记材料不会被当成受管笔记或事实，使用 `inbox add` 登记后再参与发布。目录批量采集使用 `--batch-manifest`，每项 `note_file` 可省略；任何输入预检失败时零写入。
+正文、标题、用户属性和附件可以直接编辑；无需维护正文或附件哈希。ID 与 pending/processed 状态属于系统元数据。直接放入的未登记材料不会被当成受管笔记或事实，使用 `inbox add` 登记后再参与发布。目录批量采集使用 `--batch-manifest`，每项 `note_file` 可省略；任何输入预检失败时零写入。
 
-已有 `inbox/YYYY/MM/<id>/item.md` 与 `payload/` 可直接继续整理发布，不必迁移、改名或重新导入。旧 `schema_version`、`content_hash`、`payload_hash`、`payload_bytes` 不作为 Inbox 的准入校验，也不用手动删除或更新；发布使用当前内容快照。
+已有 `inbox/YYYY/MM/<id>/item.md` 与 `payload/` 可直接继续整理发布，不必迁移、改名或重新导入。旧笔记中的 `schema_version`、`content_hash`、`payload_hash`、`payload_bytes` 等字段原样保留，不参与任何判断。
 
-`inbox show` 返回当前 `payload_path`、`payload_hash` 和完整 `item_hash`，读取不写回文件。自包含笔记的 `payload_path` 就是笔记本身，`payload_hash` 是规范化正文的哈希；有附件时是附件原始字节的哈希。哈希仅作为发布基线：编辑后重新 show 并生成 manifest，不会因为与采集时不同而报错。已冻结计划的输入内容变化或被删除，会使 apply 拒绝旧计划。
+`inbox show` 返回笔记 `path`、当前 `payload_path`、元数据和正文，读取不写回文件。自包含笔记的 `payload_path` 就是笔记本身。
 
-初始化出的 Vault 包含 Capture、Organize、Publish、Maintain、Query Workflow。Agent 根据 `content-pack.json.workflows` 路由；禁止直接创建、修改或移动 `knowledge/`。
+初始化出的 Vault 包含 Capture、Organize、Maintain、Query 四个 Workflow。Agent 根据 `content-pack.json.workflows` 路由；写入 `knowledge/` 只能通过经人确认的 `publish`。
 
 ## 内容包与草稿
 
@@ -127,68 +127,54 @@ llm-wiki template create plan --title "导出审计记录" --output ./draft.md \
   --set category=development --set description='允许审计员导出可验证记录' --wiki ~/wiki
 ```
 
-category 表示知识领域，type 表示正文结构和主要用途，两者不能互相代替。内容包的公共字段、类型字段、条件必填、关系和生命周期召回语义由 CLI 通用执行器强制校验；未知扩展属性在 draft、Promotion、索引、query/show 中往返保留。
+category 表示知识领域，type 表示正文结构和主要用途，两者不能互相代替。内容包的公共字段、类型字段、条件必填和关系规则由 CLI 评估为 warning，出现在 `publish --dry-run` 和 `doctor` 中；生命周期字段决定默认检索是否包含该知识。未知扩展属性在草稿、发布、索引、query/show/list 中往返保留。
 
 选择模板时按用途判断：要做什么及为什么这样做用方案说明，怎么执行用操作指南，解释主题或记录学习所得用知识笔记；设置、生效规则和事后总结分别使用配置说明、规则说明和复盘总结。一个主题中的需求、做法与选择理由可以放在同一篇文档，不必先拆成多种类型。准确类型名与字段读取 `content-pack.json.types`，不要根据旧名称猜测。
 
 需要额外的 Inbox 初步笔记时可用 `template create capture --kind inbox`；Knowledge 的 `note` 用于形成可发布的知识正文，两者不共用模板名。
 
-知识草稿的 JSON 结果包含 CLI 生成的 `proposed_knowledge_id`。Agent 应将它写入 create target 的 `knowledge_id`；这样同一 Promotion 中的新建和更新草稿可以预先建立 reciprocal 稳定 ID，Plan 仍会检查格式、唯一性和冲突。
-
 配置类草稿禁止包含密码、Token、私钥、cookie、恢复码等秘密，只记录非敏感配置、影响、验证和安全引用位置。
 
-## Promotion
+## 发布
 
-Promotion manifest 示例：
+草稿是 `knowledge/` 外的 Markdown 文件。没有 `id` 的草稿新建一篇知识；带已有知识 `id` 的草稿更新该文件。`inbox_ids` 声明来源 Inbox：
 
-```json
-{
-  "schema_version": 1,
-  "inboxes": [
-    {
-      "id": "inbox_01arz3ndektsv4rrffq69g5fav",
-      "payload_hash": "sha256:...",
-      "item_hash": "sha256:...",
-      "consume": true
-    }
-  ],
-  "targets": [
-    {
-      "operation": "create",
-      "draft_file": "drafts/plan.md",
-      "knowledge_id": "know_01arz3ndektsv4rrffq69g5faw",
-      "inbox_ids": ["inbox_01arz3ndektsv4rrffq69g5fav"]
-    }
-  ]
-}
+```markdown
+---
+type: plan
+category: development
+title: 导出审计记录
+description: 允许审计员导出可验证记录
+inbox_ids: [inbox_01arz3ndektsv4rrffq69g5fav]
+---
+# 导出审计记录
+...
 ```
-
-更新目标还必须提供 `knowledge_id`、`base_content_hash` 和 `base_file_hash`；两个 baseline 可从 `show` 的 JSON 结果取得，不得猜测或使用过期查询快照。
 
 ```bash
-llm-wiki promote plan --manifest ./promotion.json --wiki ~/wiki
-llm-wiki promote diff <promotion-id> --wiki ~/wiki
-llm-wiki promote apply <promotion-id> --approve <plan-hash> --wiki ~/wiki
+llm-wiki publish ./draft.md --dry-run --wiki ~/wiki --json --no-interactive
+llm-wiki publish ./draft.md --wiki ~/wiki --json --no-interactive
 ```
 
-Plan 会冻结最终 Knowledge 文档、本次引用的原始附件和内容包 identity/策略 hash；没有附件时不需要附件文件或 `attachments` 列表。diff 列出实际附件的目标路径、大小与哈希。Apply 只接受完全相同的 plan hash，且只读取冻结副本；内容包、Inbox、Knowledge、已有附件、plan 或冻结文件漂移会使 Promotion 进入 `stale`，不会写入事实。
+`--dry-run` 返回每篇草稿的 `operation`（create/update）、目标 `path`、新建的完整 `content` 或更新的 `diff`、待复制的 `attachments` 与 warnings，不写任何文件。AI 必须把预览完整展示给人，人明确确认后再去掉 `--dry-run` 执行；新建预览中的 ID 只用于展示，真实发布时重新生成。
 
-旧的冻结计划若不符合当前 Plan Schema，不能继续 diff/apply。`promote reject <promotion-id> --dry-run` 可先预览；确认后执行 `promote reject <promotion-id> --reason "重新规划"`，仅将哈希匹配的计划状态改为 `rejected`，保留原计划和差异文件，不改 Inbox 或 Knowledge。已完成的历史计划不占用 Inbox；新发布应重新生成并审阅当前格式的计划。
+真实发布持有写锁，先预检全部草稿，任一草稿无效（`PUBLISH_DRAFT_INVALID`）时零写入。随后逐篇写入：来源 Inbox 的原始附件复制到相邻的 `<slug>--<knowledge-id>.assets/<inbox-id>/` 并写入 `attachments`；更新前把当前文件保存到 `.llm-wiki/history/<knowledge-id>/<UTC 时间戳>.md`；最后原子写入知识文件，并把来源 Inbox 标记为 processed。中途失败返回 `PUBLISH_FAILED`，details 列出已写入的草稿；已写入的更新留有历史版本，可安全重试。发布后自动增量更新索引，索引失败只产生 warning。
 
-一次 Promotion 可多输入、多输出，可同时创建和更新多篇 Knowledge。每篇文档引用的原始附件会复制到相邻的 `<slug>--<knowledge-id>.assets/<inbox-id>/`；同一 Inbox 被多篇文档使用时，每篇均有独立副本。文档 frontmatter 的 `attachments` 记录文件名、相对路径、大小和哈希，`show`、`query`、索引与诊断会检查副本完整性。成功 Apply 将声明 consume 的 Inbox 标记为 processed，并自动增量更新索引；结果中的 `transaction_state` 明确区分 `complete` 与仍需恢复的 `files_committed`。清理仍是独立动作。
+改名、移动、删除知识由人直接操作；人直接编辑的知识下次查询时自动进入索引。
 
 ## 查询与清理
 
 ```bash
 llm-wiki query "问题" --wiki ~/wiki --json --no-interactive
+llm-wiki list --wiki ~/wiki --json --no-interactive
 llm-wiki show <knowledge-id> --wiki ~/wiki --json --no-interactive
 llm-wiki inbox clean <inbox-id> --dry-run --wiki ~/wiki --json --no-interactive
 llm-wiki inbox clean <inbox-id> --yes --wiki ~/wiki --no-interactive
 ```
 
-`inbox clean <id> --yes` 可删除明确选定的 pending 或 processed 笔记；`--processed` 只批量选择 processed。清理不再检查采集时哈希，也不递归删除目录或附件，避免误删共享材料。附件可在确认用途后单独手工删除。删除活动计划引用的 Inbox 后，该计划不能再 apply。
+`inbox clean <id> --yes` 可删除明确选定的 pending 或 processed 笔记；`--processed` 只批量选择 processed。清理不递归删除目录或附件，避免误删共享材料。附件可在确认用途后单独手工删除。
 
-Query 只从 SQLite 选择 Knowledge 候选，并在返回前回读 Markdown 校验文件、正文和 chunk。它不会搜索 Inbox，也不会自动修复索引。Inbox 清理后，Knowledge、query、show、doctor 和索引重建仍应正常。
+`query` 与 `list` 读取前自动发现新增、修改或删除的 Knowledge 并增量更新索引，无需手动 `index update`；无法解析的文件跳过并给出 warning。Query 先严格匹配，结果不足时放宽为中文两字词与英文单词匹配，默认排除失效知识。`list` 返回全部知识的标题、类型、别名、标签和内容包属性（如描述、分类），供 AI 浏览目录；`show` 直接读取 Markdown。三者都不读取 Inbox；清理 Inbox 不影响 Knowledge 与检索。
 
 ## Skill
 
@@ -204,10 +190,10 @@ Codex 的个人目录为 `~/.agents/skills`，Claude Code 按官方 Agent Skills
 
 ## 安全边界
 
-- instance、Knowledge frontmatter、content pack policy 与 Promotion 只接受仓库当前 Schema 定义的契约；identity 或版本不匹配直接拒绝，不读取或迁移旧契约。Inbox 不以版本字段或采集时哈希限制后续使用。
+- instance 配置与 content pack 只接受当前 Schema 版本，不匹配直接拒绝，不做迁移。Knowledge 与 Inbox 的 frontmatter 不带版本，按字段读取，未知字段原样保留。
 - 所有批量写入先全量预检；受管路径拒绝逃逸、symlink、hardlink、非普通文件和超限输入。
-- `--dry-run` 不创建目录、锁、Promotion、事务、索引、注册、Skill 文件或自升级临时文件，也不发起升级网络请求。
+- `--dry-run` 不创建目录、锁、索引、注册、Skill 文件或自升级临时文件，也不发起升级网络请求。
 - 私有目录默认 `0700`，受管文件默认 `0600`。
-- 中断事务按 `prepared -> files_committed -> complete` 恢复；SQLite 不覆盖 Markdown。
+- 被覆盖的知识保存在 `.llm-wiki/history/`；SQLite 索引只保存可从 Markdown 重建的内容，不覆盖 Markdown。
 
-架构与恢复细节见 [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md)，内置 personal 内容包的设计与编写要求见 [docs/PERSONAL_CONTENT_PACK.md](docs/PERSONAL_CONTENT_PACK.md)，仓库工程规范见 [AGENTS.md](AGENTS.md)。
+架构与发布细节见 [docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md)，内置 personal 内容包的设计与编写要求见 [docs/PERSONAL_CONTENT_PACK.md](docs/PERSONAL_CONTENT_PACK.md)，仓库工程规范见 [AGENTS.md](AGENTS.md)。

@@ -15,7 +15,7 @@ import (
 	"llm-wiki/internal/document"
 	"llm-wiki/internal/inbox"
 	indexstore "llm-wiki/internal/index"
-	"llm-wiki/internal/promote"
+	"llm-wiki/internal/publish"
 	"llm-wiki/internal/templates"
 	"llm-wiki/internal/vault"
 )
@@ -84,16 +84,17 @@ func TestNoObsidianFullLifecycleAndRebuildEquivalence(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(root, ".obsidian")); !os.IsNotExist(err) {
 				t.Fatalf("init unexpectedly required .obsidian: %v", err)
 			}
-			var added []inbox.Added
+			var id, itemRel string
 			if layout == "date-note" {
-				added, err = inbox.Add(cfg, inbox.AddOptions{Input: "-", Name: "source.txt", Source: "user", Stdin: bytes.NewBufferString("Stable IR separates compiler components."), Now: time.Unix(100, 0).UTC()})
+				added, err := inbox.Add(cfg, inbox.AddOptions{Input: "-", Name: "source.txt", Source: "user", Stdin: bytes.NewBufferString("Stable IR separates compiler components."), Now: time.Unix(100, 0).UTC()})
 				if err != nil {
 					t.Fatal(err)
 				}
+				id, itemRel = added[0].ID, added[0].ItemPath
 			} else {
-				// Literal output from the original item/payload format, with edited content
-				// and obsolete capture hashes. Raw payload frontmatter is not an Inbox record.
-				id := "inbox_01arz3ndektsv4rrffq69g5fav"
+				// Literal output from the original item/payload format, including keys the
+				// current tool no longer writes. Raw payload frontmatter is not an Inbox record.
+				id = "inbox_01arz3ndektsv4rrffq69g5fav"
 				itemDir := filepath.Join(cfg.Paths.Inbox, "2026", "08", id)
 				if err := os.MkdirAll(filepath.Join(root, itemDir, "payload"), 0o700); err != nil {
 					t.Fatal(err)
@@ -105,10 +106,10 @@ func TestNoObsidianFullLifecycleAndRebuildEquivalence(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(root, itemDir, "payload", "source.md"), []byte("---\nschema_version: [raw unfinished frontmatter\n---\nEdited compiler source material."), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				added = []inbox.Added{{ID: id, ItemPath: filepath.Join(itemDir, "item.md")}}
+				itemRel = filepath.Join(itemDir, "item.md")
 			}
-			// Inbox is editable before publication; the manifest must bind its current bytes.
-			itemPath := filepath.Join(root, added[0].ItemPath)
+			// Inbox is freely editable and movable before publication.
+			itemPath := filepath.Join(root, itemRel)
 			itemBytes, err := os.ReadFile(itemPath)
 			if err != nil {
 				t.Fatal(err)
@@ -122,71 +123,66 @@ func TestNoObsidianFullLifecycleAndRebuildEquivalence(t *testing.T) {
 				t.Fatal(err)
 			}
 			beforeRead := snapshotFiles(t, root)
-			current, err := inbox.Show(cfg, added[0].ID)
+			current, err := inbox.Show(cfg, id)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(beforeRead, snapshotFiles(t, root)) {
 				t.Fatal("reading Inbox migrated or rewrote existing files")
 			}
-			if layout == "item-payload" {
-				payload, err := os.ReadFile(current.PayloadPath)
-				if err != nil || current.PayloadHash != document.HashBytes(payload) || current.PayloadHash == current.Metadata.PayloadHash || current.FileHash != document.HashBytes(itemBytes) {
-					t.Fatalf("old Inbox did not snapshot current material: %#v %v", current, err)
-				}
-			}
-			added[0].ItemHash, added[0].PayloadHash = current.FileHash, current.PayloadHash
+
 			work := t.TempDir()
 			draft := filepath.Join(work, "draft.md")
-			if err := os.WriteFile(draft, []byte("---\ntype: note\ncategory: development\ntitle: Stable IR\ndescription: Stable compiler boundary\nlifecycle: current\n---\n# Stable IR\n\nStable IR separates compiler frontends, optimizers, and backends.\n"), 0o600); err != nil {
+			if err := os.WriteFile(draft, []byte("---\ntype: note\ncategory: development\ntitle: Stable IR\ndescription: Stable compiler boundary\nlifecycle: current\ninbox_ids: ["+id+"]\n---\n# Stable IR\n\nStable IR separates compiler frontends, optimizers, and backends.\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			knowledgeID := "know_01arz3ndektsv4rrffq69g5faw"
-			manifest := promote.Manifest{SchemaVersion: 1,
-				Inboxes: []promote.ManifestInbox{{ID: added[0].ID, PayloadHash: added[0].PayloadHash, ItemHash: added[0].ItemHash, Consume: true}},
-				Targets: []promote.ManifestTarget{{Operation: "create", DraftFile: "draft.md", KnowledgeID: knowledgeID, InboxIDs: []string{added[0].ID}}}}
-			data, _ := json.Marshal(manifest)
-			manifestPath := filepath.Join(work, "promotion.json")
-			if err := os.WriteFile(manifestPath, data, 0o600); err != nil {
-				t.Fatal(err)
+			preview, err := publish.Publish(cfg, publish.Options{Drafts: []string{draft}, DryRun: true, Now: time.Unix(200, 0).UTC()})
+			if err != nil || !reflect.DeepEqual(beforeRead, snapshotFiles(t, root)) {
+				t.Fatalf("dry-run failed or wrote files: %v", err)
 			}
-			planned, err := promote.PlanPromotion(cfg, promote.PlanOptions{ManifestPath: manifestPath, Now: time.Unix(200, 0).UTC()})
+			published, err := publish.Publish(cfg, publish.Options{Drafts: []string{draft}, Now: time.Unix(300, 0).UTC()})
 			if err != nil {
 				t.Fatal(err)
 			}
-			applied, err := promote.Apply(cfg, planned.Plan.ID, planned.PlanHash, false, time.Unix(300, 0).UTC())
-			if err != nil {
-				t.Fatal(err)
+			knowledgeID := published.Items[0].KnowledgeID
+			// The preview id is only for display; a create gets its final id when written.
+			if preview.Items[0].Operation != "create" || published.Items[0].Operation != "create" || !strings.HasPrefix(published.Items[0].Path, "knowledge/note/stable-ir--") || !document.ValidID("know", knowledgeID) {
+				t.Fatalf("published target differs from the confirmed preview: %#v %#v", preview.Items[0], published.Items[0])
 			}
 			if _, err := indexstore.Rebuild(cfg); err != nil {
 				t.Fatal(err)
 			}
-			if err := promote.CompleteOperation(cfg, applied.OperationID); err != nil {
-				t.Fatal(err)
+			processed, err := inbox.Show(cfg, id)
+			if err != nil || processed.Metadata.Status != "processed" || processed.Path != moved || processed.Metadata.Payload != current.Metadata.Payload ||
+				!reflect.DeepEqual(processed.Metadata.Extra, current.Metadata.Extra) || !reflect.DeepEqual(processed.Metadata.KnowledgeIDs, []string{knowledgeID}) {
+				t.Fatalf("publishing migrated or broke Inbox material: %#v %v", processed, err)
 			}
-			processed, err := inbox.Show(cfg, added[0].ID)
-			if err != nil || processed.Metadata.Status != "processed" || processed.Path != moved || processed.Metadata.SchemaVersion != current.Metadata.SchemaVersion || processed.Metadata.Payload != current.Metadata.Payload || processed.Metadata.PayloadHash != current.Metadata.PayloadHash || processed.Metadata.PayloadBytes != current.Metadata.PayloadBytes {
-				t.Fatalf("consume migrated or broke Inbox material: %#v %v", processed, err)
-			}
-			before, err := indexstore.SearchCandidates(cfg, "compiler frontends backends", 8)
-			if err != nil || len(before) == 0 || before[0].KnowledgeID != knowledgeID {
+			before, err := indexstore.Search(cfg, "compiler frontends backends", indexstore.SearchOptions{Limit: 8})
+			if err != nil || len(before.Candidates) == 0 || before.Candidates[0].KnowledgeID != knowledgeID {
 				t.Fatalf("query before clean failed: %#v %v", before, err)
 			}
-			cleaned, err := inbox.Clean(cfg, inbox.CleanOptions{IDs: []string{added[0].ID}, Yes: true})
+			cleaned, err := inbox.Clean(cfg, inbox.CleanOptions{IDs: []string{id}, Yes: true})
 			if err != nil || cleaned.Deleted != 1 {
 				t.Fatalf("processed clean failed: %#v %v", cleaned, err)
 			}
 			doc, err := document.FindByID(cfg.KnowledgeDir(), knowledgeID)
-			if err != nil || doc.Metadata.Lineage[0].InboxID != added[0].ID || doc.Metadata.Lineage[0].PayloadHash != current.PayloadHash {
-				t.Fatalf("Knowledge lost historical lineage: %#v %v", doc, err)
+			if err != nil || !reflect.DeepEqual(doc.Metadata.InboxIDs, []string{id}) {
+				t.Fatalf("Knowledge lost its source reference: %#v %v", doc, err)
 			}
-			if err := doc.Validate("knowledge", true); err != nil {
+			if err := doc.Validate("knowledge"); err != nil {
 				t.Fatalf("published Knowledge is not independently valid: %v", err)
 			}
 			if layout == "item-payload" {
-				if _, err := os.Stat(current.PayloadPath); err != nil {
-					t.Fatalf("cleanup removed the existing payload: %v", err)
+				// The payload is copied next to the knowledge file and survives Inbox cleanup.
+				if len(doc.Metadata.Attachments) != 1 {
+					t.Fatalf("payload was not attached: %#v", doc.Metadata.Attachments)
 				}
+				attached, err := os.ReadFile(filepath.Join(filepath.Dir(doc.Path), filepath.FromSlash(doc.Metadata.Attachments[0])))
+				if err != nil || !strings.Contains(string(attached), "Edited compiler source material.") {
+					t.Fatalf("attachment does not hold the current payload: %q %v", attached, err)
+				}
+			} else if len(doc.Metadata.Attachments) != 0 {
+				t.Fatalf("note without payload produced attachments: %#v", doc.Metadata.Attachments)
 			}
 			if err := os.Remove(indexstore.DBPath(cfg)); err != nil {
 				t.Fatal(err)
@@ -194,7 +190,7 @@ func TestNoObsidianFullLifecycleAndRebuildEquivalence(t *testing.T) {
 			if _, err := indexstore.Rebuild(cfg); err != nil {
 				t.Fatal(err)
 			}
-			after, err := indexstore.SearchCandidates(cfg, "compiler frontends backends", 8)
+			after, err := indexstore.Search(cfg, "compiler frontends backends", indexstore.SearchOptions{Limit: 8})
 			if err != nil || !reflect.DeepEqual(before, after) {
 				t.Fatalf("query changed after Inbox clean and index rebuild\nbefore=%#v\nafter=%#v\nerr=%v", before, after, err)
 			}
@@ -209,7 +205,7 @@ func TestPersonalContentPackPublishesSixTypesAcrossFourDomains(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := initialized.Config
-	for _, name := range []string{"capture", "organize", "publish", "maintain", "query"} {
+	for _, name := range []string{"capture", "organize", "maintain", "query"} {
 		if _, err := os.Stat(filepath.Join(root, "workflows", name+".md")); err != nil {
 			t.Fatalf("initialized Vault omitted %s workflow: %v", name, err)
 		}
@@ -220,18 +216,17 @@ func TestPersonalContentPackPublishesSixTypesAcrossFourDomains(t *testing.T) {
 		title    string
 		keyword  string
 		set      []string
-		id       string
 	}
 	fixtures := []fixture{
-		{category: "development", kind: "plan", title: "Audit export plan", keyword: "auditexporttoken", set: []string{"plan_state=approved", "stakeholders=[auditor]"}, id: "know_01arz3ndektsv4rrffq69g5faw"},
-		{category: "learning", kind: "note", title: "Compiler pipeline notes", keyword: "compilerlearningtoken", set: []string{"source_references=[book-chapter-1]"}, id: "know_01arz3ndektsv4rrffq69g5fax"},
-		{category: "configuration", kind: "config", title: "Build cache configuration", keyword: "cacheconfigurationtoken", set: []string{"system=build-cache", "environment=local", "security_reference=secret-manager/path-only"}, id: "know_01arz3ndektsv4rrffq69g5fay"},
-		{category: "business", kind: "rule", title: "Refund review rule", keyword: "refundruletoken", set: []string{"rule_state=active", "rule_owner=finance"}, id: "know_01arz3ndektsv4rrffq69g5faz"},
-		{category: "business", kind: "guide", title: "Refund handling guide", keyword: "refundguidetoken", set: []string{"owner=operations"}, id: "know_01arz3ndektsv4rrffq69g5fb0"},
-		{category: "learning", kind: "review", title: "Compiler study review", keyword: "compilerreviewtoken", set: []string{"participants=[learner]"}, id: "know_01arz3ndektsv4rrffq69g5fb1"},
+		{category: "development", kind: "plan", title: "Audit export plan", keyword: "auditexporttoken", set: []string{"plan_state=approved", "stakeholders=[auditor]"}},
+		{category: "learning", kind: "note", title: "Compiler pipeline notes", keyword: "compilerlearningtoken", set: []string{"source_references=[book-chapter-1]"}},
+		{category: "configuration", kind: "config", title: "Build cache configuration", keyword: "cacheconfigurationtoken", set: []string{"system=build-cache", "environment=local", "security_reference=secret-manager/path-only"}},
+		{category: "business", kind: "rule", title: "Refund review rule", keyword: "refundruletoken", set: []string{"rule_state=active", "rule_owner=finance"}},
+		{category: "business", kind: "guide", title: "Refund handling guide", keyword: "refundguidetoken", set: []string{"owner=operations"}},
+		{category: "learning", kind: "review", title: "Compiler study review", keyword: "compilerreviewtoken", set: []string{"participants=[learner]"}},
 	}
 	work := t.TempDir()
-	manifest := promote.Manifest{SchemaVersion: 1}
+	var drafts []string
 	for i, item := range fixtures {
 		added, err := inbox.Add(cfg, inbox.AddOptions{
 			Input: "-", Name: item.kind + ".txt", Source: "e2e",
@@ -240,9 +235,8 @@ func TestPersonalContentPackPublishesSixTypesAcrossFourDomains(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		draftName := item.kind + ".md"
-		draftPath := filepath.Join(work, draftName)
-		set := append([]string{"category=" + item.category, "description=Representative " + item.category + " knowledge"}, item.set...)
+		draftPath := filepath.Join(work, item.kind+".md")
+		set := append([]string{"category=" + item.category, "description=Representative " + item.category + " knowledge", "inbox_ids=[" + added[0].ID + "]"}, item.set...)
 		if _, err := templates.CreateDraft(cfg, templates.CreateOptions{
 			Kind: "knowledge", Name: item.kind, Title: item.title, Output: draftPath, Set: set,
 			Now: time.Unix(150, 0).UTC(),
@@ -266,46 +260,33 @@ func TestPersonalContentPackPublishesSixTypesAcrossFourDomains(t *testing.T) {
 		if err := os.WriteFile(draftPath, finalDraft, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		manifest.Inboxes = append(manifest.Inboxes, promote.ManifestInbox{
-			ID: added[0].ID, PayloadHash: added[0].PayloadHash, ItemHash: added[0].ItemHash, Consume: true,
-		})
-		manifest.Targets = append(manifest.Targets, promote.ManifestTarget{
-			Operation: "create", DraftFile: draftName, KnowledgeID: item.id, InboxIDs: []string{added[0].ID},
-		})
+		drafts = append(drafts, draftPath)
 	}
-	data, err := json.Marshal(manifest)
+	published, err := publish.Publish(cfg, publish.Options{Drafts: drafts, Now: time.Unix(300, 0).UTC()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifestPath := filepath.Join(work, "promotion.json")
-	if err := os.WriteFile(manifestPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	planned, err := promote.PlanPromotion(cfg, promote.PlanOptions{ManifestPath: manifestPath, Now: time.Unix(200, 0).UTC()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	applied, err := promote.Apply(cfg, planned.Plan.ID, planned.PlanHash, false, time.Unix(300, 0).UTC())
-	if err != nil {
-		t.Fatal(err)
+	if len(published.ProcessedInbox) != len(fixtures) {
+		t.Fatalf("not every source Inbox was processed: %#v", published.ProcessedInbox)
 	}
 	if _, err := indexstore.Rebuild(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err := promote.CompleteOperation(cfg, applied.OperationID); err != nil {
-		t.Fatal(err)
-	}
-	for _, item := range fixtures {
-		doc, err := document.FindByID(cfg.KnowledgeDir(), item.id)
+	for i, item := range fixtures {
+		result := published.Items[i]
+		if len(result.Warnings) != 0 {
+			t.Fatalf("complete %s draft produced content-pack warnings: %v", item.kind, result.Warnings)
+		}
+		doc, err := document.FindByID(cfg.KnowledgeDir(), result.KnowledgeID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if doc.Metadata.Type != item.kind || doc.Metadata.Extra["category"] != item.category {
 			t.Fatalf("published metadata lost orthogonal category/type: %#v", doc.Metadata)
 		}
-		candidates, err := indexstore.SearchCandidates(cfg, item.keyword, 4)
-		if err != nil || len(candidates) == 0 || candidates[0].KnowledgeID != item.id {
-			t.Fatalf("query failed for %s/%s: %#v %v", item.category, item.kind, candidates, err)
+		found, err := indexstore.Search(cfg, item.keyword, indexstore.SearchOptions{Limit: 4})
+		if err != nil || len(found.Candidates) == 0 || found.Candidates[0].KnowledgeID != result.KnowledgeID {
+			t.Fatalf("query failed for %s/%s: %#v %v", item.category, item.kind, found, err)
 		}
 	}
 }

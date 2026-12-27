@@ -26,7 +26,7 @@ func TestAddPreservesPayloadAndPreliminaryNote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result) != 1 || result[0].Status != "pending" || result[0].PayloadHash != document.HashBytes(payload) {
+	if len(result) != 1 || result[0].Status != "pending" || result[0].Bytes != int64(len(payload)) {
 		t.Fatalf("unexpected add result %#v", result)
 	}
 	stored, err := os.ReadFile(filepath.Join(cfg.Root, filepath.FromSlash(result[0].PayloadPath)))
@@ -273,7 +273,7 @@ func TestEditableInboxUsesReadableDateNameAndCurrentSnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 		doc, err := Show(cfg, item.ID)
-		if err != nil || doc.Path != moved || doc.FileHash == item.ItemHash || doc.PayloadHash != document.HashBytes([]byte("手动补充后的原文")) {
+		if err != nil || doc.Path != moved || doc.PayloadPath != moved || !bytes.Contains(doc.Body, []byte("手动补充后的原文")) {
 			t.Fatalf("editing/moving broke Inbox: %#v %v", doc, err)
 		}
 		if err := os.Rename(moved, path); err != nil {
@@ -294,7 +294,7 @@ func TestAttachmentEditsAndMissingAttachmentsDoNotBlockCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, err := Show(cfg, item.ID)
-	if err != nil || doc.PayloadHash != document.HashBytes([]byte("edited attachment")) {
+	if err != nil || doc.PayloadPath != payload {
 		t.Fatalf("edit rejected: %#v %v", doc, err)
 	}
 	doc.Metadata.Status = "processed"
@@ -497,8 +497,11 @@ func TestCommitCollisionRollsBackOnlyNewFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := []prepared{{files: map[string][]byte{"inbox/topic/attachments/a.bin": []byte("new attachment"), "inbox/topic/index.md": []byte("new index"), "inbox/z.md": []byte("must not overwrite")}}}
-	if err := commit(cfg, items, time.Unix(100, 0).UTC()); err == nil {
+	if err := commit(cfg, items); err == nil {
 		t.Fatal("commit overwrote an existing target")
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(cfg.RuntimeDir(), "inbox-add-*")); len(leftovers) != 0 {
+		t.Fatalf("failed commit left staging directories: %v", leftovers)
 	}
 	data, err := os.ReadFile(existing)
 	if err != nil || string(data) != "keep existing" {

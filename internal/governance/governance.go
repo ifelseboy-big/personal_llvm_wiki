@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	PolicySchemaVersion = 1
+	PolicySchemaVersion = 2
 	maxPolicyBytes      = 1024 * 1024
 )
 
@@ -31,23 +31,21 @@ var (
 	footnotePattern         = regexp.MustCompile(`\[\^([^\]\s]+)\]`)
 	footnoteDefinition      = regexp.MustCompile(`^\[\^([^\]\s]+)\]:[ \t]*(.*)$`)
 	reservedProperties      = map[string]bool{
-		"schema_version": true, "id": true, "type": true, "title": true, "status": true,
+		"id": true, "type": true, "title": true, "status": true,
 		"source": true, "captured_at": true, "published_at": true, "updated_at": true,
-		"content_hash": true, "media_type": true, "original_name": true, "payload": true,
-		"payload_hash": true, "payload_bytes": true, "processed_at": true, "knowledge_ids": true,
-		"lineage": true, "tags": true, "aliases": true, "governance_version": true,
+		"media_type": true, "original_name": true, "payload": true, "processed_at": true,
+		"knowledge_ids": true, "inbox_ids": true, "attachments": true, "tags": true, "aliases": true,
 	}
 )
 
 type Policy struct {
-	SchemaVersion     int                  `json:"schema_version"`
-	Name              string               `json:"name"`
-	Version           string               `json:"version"`
-	GovernanceVersion string               `json:"governance_version"`
-	Categories        []NamedDefinition    `json:"categories"`
-	Types             []TypeRule           `json:"types"`
-	Knowledge         KnowledgeRules       `json:"knowledge"`
-	Workflows         []WorkflowDefinition `json:"workflows"`
+	SchemaVersion int                  `json:"schema_version"`
+	Name          string               `json:"name"`
+	Version       string               `json:"version"`
+	Categories    []NamedDefinition    `json:"categories"`
+	Types         []TypeRule           `json:"types"`
+	Knowledge     KnowledgeRules       `json:"knowledge"`
+	Workflows     []WorkflowDefinition `json:"workflows"`
 }
 
 type NamedDefinition struct {
@@ -130,12 +128,6 @@ type RetrievalConstraints struct {
 	NotAfterUnix  *int64
 }
 
-type Relation struct {
-	Property string
-	Link     string
-	Target   *document.Document
-}
-
 func Load(cfg *config.Instance) (*Policy, error) {
 	if cfg == nil {
 		return nil, errors.New("content pack requires a resolved wiki")
@@ -164,9 +156,6 @@ func Load(cfg *config.Instance) (*Policy, error) {
 	policy, err := Parse(data)
 	if err != nil {
 		return nil, err
-	}
-	if policy.Name != cfg.Template.Name || policy.Version != cfg.Template.Version {
-		return nil, fmt.Errorf("content pack identity %s@%s does not match instance template %s@%s", policy.Name, policy.Version, cfg.Template.Name, cfg.Template.Version)
 	}
 	for _, item := range policy.Types {
 		if err := validatePackReference(cfg, item.Template, "type template"); err != nil {
@@ -197,22 +186,6 @@ func Parse(data []byte) (*Policy, error) {
 	return &policy, nil
 }
 
-func Version(cfg *config.Instance) (string, error) {
-	policy, err := Load(cfg)
-	if err != nil {
-		return "", err
-	}
-	return policy.GovernanceVersion, nil
-}
-
-func Hash(cfg *config.Instance) (string, error) {
-	policy, err := Load(cfg)
-	if err != nil {
-		return "", err
-	}
-	return policy.Hash()
-}
-
 func (p *Policy) Hash() (string, error) {
 	if p == nil {
 		return "", errors.New("content pack hash requires a policy")
@@ -224,140 +197,92 @@ func (p *Policy) Hash() (string, error) {
 	return document.HashBytes(data), nil
 }
 
-func ValidateForPromotion(cfg *config.Instance, doc *document.Document, prospective map[string]*document.Document, now time.Time) error {
-	policy, err := Load(cfg)
-	if err != nil {
-		return err
-	}
-	return validateKnowledge(policy, cfg, doc, prospective, now)
-}
-
-func ValidateForPromotionWithPolicy(policy *Policy, cfg *config.Instance, doc *document.Document, prospective map[string]*document.Document, now time.Time) error {
-	return validateKnowledge(policy, cfg, doc, prospective, now)
-}
-
-func ValidateStored(cfg *config.Instance, doc *document.Document, now time.Time) error {
-	policy, err := Load(cfg)
-	if err != nil {
-		return err
-	}
-	return validateKnowledge(policy, cfg, doc, nil, now)
-}
-
-func validateKnowledge(policy *Policy, cfg *config.Instance, doc *document.Document, prospective map[string]*document.Document, now time.Time) error {
-	if policy == nil || cfg == nil || doc == nil {
-		return errors.New("knowledge governance validation requires a content pack, wiki, and document")
+// Check evaluates content-pack rules for one knowledge document. Rules never
+// block reads or writes; every problem is returned as a sorted warning. known
+// maps knowledge IDs to documents and resolves relation targets.
+func (p *Policy) Check(doc *document.Document, known map[string]*document.Document, now time.Time) []string {
+	if p == nil || doc == nil {
+		return nil
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	var problems []error
-	if doc.Metadata.GovernanceVersion != policy.GovernanceVersion {
-		problems = append(problems, fmt.Errorf("knowledge governance_version must be %q", policy.GovernanceVersion))
-	}
-	typeRule := policy.typeRule(doc.Metadata.Type)
+	var warnings []string
+	add := func(format string, args ...any) { warnings = append(warnings, fmt.Sprintf(format, args...)) }
+	typeRule := p.typeRule(doc.Metadata.Type)
 	if typeRule == nil {
-		problems = append(problems, fmt.Errorf("knowledge type %q is not declared by content pack %s@%s", doc.Metadata.Type, policy.Name, policy.Version))
+		add("type %q is not declared by the content pack", doc.Metadata.Type)
 	}
-	for _, rule := range policy.Knowledge.Fields {
-		if err := validateField(doc.Metadata, rule, policy, "content pack"); err != nil {
-			problems = append(problems, err)
+	for _, rule := range p.Knowledge.Fields {
+		if err := validateField(doc.Metadata, rule, p); err != nil {
+			warnings = append(warnings, err.Error())
 		}
 	}
 	if typeRule != nil {
 		for _, rule := range typeRule.Fields {
-			if err := validateField(doc.Metadata, rule, policy, "knowledge type "+typeRule.Name); err != nil {
-				problems = append(problems, err)
+			if err := validateField(doc.Metadata, rule, p); err != nil {
+				warnings = append(warnings, err.Error())
 			}
 		}
 	}
 	body := lintableMarkdown(string(document.NormalizeMarkdownBody(doc.Body)))
 	metadataJSON, _ := json.Marshal(doc.Metadata)
-	if policy.Knowledge.Quality.RejectTemplateVariables && (templateVariablePattern.MatchString(body) || templateVariablePattern.Match(metadataJSON)) {
-		problems = append(problems, errors.New("knowledge draft contains unresolved template variables"))
+	if p.Knowledge.Quality.RejectTemplateVariables && (templateVariablePattern.MatchString(body) || templateVariablePattern.Match(metadataJSON)) {
+		add("contains unresolved template variables")
 	}
-	if policy.Knowledge.Quality.RejectPromptComments && (strings.Contains(body, "llm-wiki:prompt") || bytesContains(metadataJSON, "llm-wiki:prompt")) {
-		problems = append(problems, errors.New("knowledge draft contains unresolved llm-wiki prompt comments"))
+	if p.Knowledge.Quality.RejectPromptComments && (strings.Contains(body, "llm-wiki:prompt") || strings.Contains(string(metadataJSON), "llm-wiki:prompt")) {
+		add("contains unresolved llm-wiki:prompt comments")
 	}
-	if policy.Knowledge.Quality.RequireH1Title {
+	if p.Knowledge.Quality.RequireH1Title {
 		if heading := firstHeading(doc.Body); heading == "" {
-			problems = append(problems, errors.New("knowledge body requires a level-one heading"))
+			add("body has no level-one heading")
 		} else if heading != strings.TrimSpace(doc.Metadata.Title) {
-			problems = append(problems, fmt.Errorf("knowledge title %q does not match first H1 %q", doc.Metadata.Title, heading))
+			add("title %q does not match first H1 %q", doc.Metadata.Title, heading)
 		}
 	}
-	if policy.Knowledge.Quality.RequireCompleteFootnotes {
-		if err := ValidateCitations(doc, false); err != nil {
-			problems = append(problems, err)
-		}
+	if p.Knowledge.Quality.RequireCompleteFootnotes {
+		warnings = append(warnings, footnoteProblems(body)...)
 	}
-	relations, relationErr := validateRelations(policy, cfg, doc, prospective)
-	if relationErr != nil {
-		problems = append(problems, relationErr)
-	} else if err := validateReciprocals(policy, doc, relations); err != nil {
-		problems = append(problems, err)
-	}
-	if _, err := assessLifecycle(policy, doc.Metadata, now); err != nil {
-		problems = append(problems, err)
-	}
-	return errors.Join(problems...)
+	warnings = append(warnings, p.relationProblems(doc, known)...)
+	return SortedWarnings(warnings)
 }
 
-func ValidateCitations(doc *document.Document, requireReference bool) error {
-	if doc == nil {
-		return errors.New("citation validation requires a document")
-	}
-	definitions := map[string]string{}
+func footnoteProblems(body string) []string {
+	definitions := map[string]bool{}
 	references := map[string]bool{}
-	var problems []error
-	for _, line := range strings.Split(lintableMarkdown(string(document.NormalizeMarkdownBody(doc.Body))), "\n") {
+	var problems []string
+	for _, line := range strings.Split(body, "\n") {
 		remaining := line
 		if match := footnoteDefinition.FindStringSubmatch(line); match != nil {
-			label := match[1]
-			if _, duplicate := definitions[label]; duplicate {
-				problems = append(problems, fmt.Errorf("duplicate footnote definition %q", label))
+			if definitions[match[1]] {
+				problems = append(problems, fmt.Sprintf("duplicate footnote definition %q", match[1]))
 			}
-			definitions[label] = strings.TrimSpace(match[2])
+			definitions[match[1]] = true
 			remaining = ""
 		}
 		for _, match := range footnotePattern.FindAllStringSubmatch(remaining, -1) {
 			references[match[1]] = true
 		}
 	}
-	if requireReference && len(references) == 0 {
-		problems = append(problems, errors.New("knowledge body requires at least one footnote reference"))
-	}
 	for _, label := range sortedMapKeys(references) {
-		if _, exists := definitions[label]; !exists {
-			problems = append(problems, fmt.Errorf("footnote %q has no definition", label))
+		if !definitions[label] {
+			problems = append(problems, fmt.Sprintf("footnote %q has no definition", label))
 		}
 	}
 	for _, label := range sortedMapKeys(definitions) {
 		if !references[label] {
-			problems = append(problems, fmt.Errorf("footnote definition %q is unused", label))
+			problems = append(problems, fmt.Sprintf("footnote definition %q is unused", label))
 		}
 	}
-	return errors.Join(problems...)
+	return problems
 }
 
-func ValidateRelations(cfg *config.Instance, doc *document.Document) ([]Relation, error) {
-	policy, err := Load(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return validateRelations(policy, cfg, doc, nil)
-}
-
-func validateRelations(policy *Policy, cfg *config.Instance, doc *document.Document, prospective map[string]*document.Document) ([]Relation, error) {
-	if policy == nil || cfg == nil || doc == nil {
-		return nil, errors.New("relation validation requires a content pack, wiki, and document")
-	}
-	var relations []Relation
-	var problems []error
-	for _, rule := range policy.Knowledge.Relations {
+func (p *Policy) relationProblems(doc *document.Document, known map[string]*document.Document) []string {
+	var problems []string
+	for _, rule := range p.Knowledge.Relations {
 		links, exists, err := ExtraStringList(doc.Metadata, rule.Field)
 		if err != nil {
-			problems = append(problems, err)
+			problems = append(problems, err.Error())
 			continue
 		}
 		if !exists {
@@ -365,185 +290,106 @@ func validateRelations(policy *Policy, cfg *config.Instance, doc *document.Docum
 		}
 		seen := map[string]bool{}
 		for _, id := range links {
-			if seen[id] {
-				problems = append(problems, fmt.Errorf("duplicate %s knowledge id %q", rule.Field, id))
+			switch {
+			case seen[id]:
+				problems = append(problems, fmt.Sprintf("%s lists %s more than once", rule.Field, id))
+				continue
+			case !document.ValidID("know", id):
+				problems = append(problems, fmt.Sprintf("%s value %q is not a knowledge id", rule.Field, id))
+				continue
+			case id == doc.Metadata.ID:
+				problems = append(problems, fmt.Sprintf("%s links the document to itself", rule.Field))
 				continue
 			}
 			seen[id] = true
-			if !document.ValidID("know", id) {
-				problems = append(problems, fmt.Errorf("%s relation %q is not a knowledge id", rule.Field, id))
-				continue
-			}
-			target := prospective[id]
-			var resolveErr error
+			target := known[id]
 			if target == nil {
-				target, resolveErr = document.FindByID(cfg.KnowledgeDir(), id)
-			}
-			if resolveErr != nil {
-				problems = append(problems, fmt.Errorf("%s: %w", rule.Field, resolveErr))
+				problems = append(problems, fmt.Sprintf("%s target %s does not exist", rule.Field, id))
 				continue
 			}
-			var err error
-			if prospective[id] == nil {
-				err = target.ValidateStoredAttachments()
-			} else {
-				err = target.Validate("knowledge", true)
-			}
-			if err != nil {
-				problems = append(problems, fmt.Errorf("%s: %w", rule.Field, err))
+			if rule.Reciprocal == "" {
 				continue
 			}
-			if target.Metadata.ID == doc.Metadata.ID {
-				problems = append(problems, fmt.Errorf("%s cannot link knowledge %s to itself", rule.Field, doc.Metadata.ID))
-				continue
-			}
-			relations = append(relations, Relation{Property: rule.Field, Link: id, Target: target})
-		}
-	}
-	return relations, errors.Join(problems...)
-}
-
-func ValidateReciprocalRelations(cfg *config.Instance, doc *document.Document) error {
-	policy, err := Load(cfg)
-	if err != nil {
-		return err
-	}
-	relations, err := validateRelations(policy, cfg, doc, nil)
-	if err != nil {
-		return err
-	}
-	return validateReciprocals(policy, doc, relations)
-}
-
-func validateReciprocals(policy *Policy, doc *document.Document, relations []Relation) error {
-	var problems []error
-	for _, relation := range relations {
-		rule := policy.relationRule(relation.Property)
-		if rule == nil || rule.Reciprocal == "" {
-			continue
-		}
-		links, _, err := ExtraStringList(relation.Target.Metadata, rule.Reciprocal)
-		if err != nil {
-			problems = append(problems, err)
-			continue
-		}
-		found := false
-		for _, id := range links {
-			if id == doc.Metadata.ID {
-				found = true
-				break
+			back, _, err := ExtraStringList(target.Metadata, rule.Reciprocal)
+			if err != nil || !contains(back, doc.Metadata.ID) {
+				problems = append(problems, fmt.Sprintf("%s target %s does not list this document in %s", rule.Field, id, rule.Reciprocal))
 			}
 		}
-		if !found {
-			problems = append(problems, fmt.Errorf("knowledge %s %s %s but reciprocal %s link is missing", doc.Metadata.ID, relation.Property, relation.Target.Metadata.ID, rule.Reciprocal))
-		}
 	}
-	return errors.Join(problems...)
+	return problems
 }
 
-func AssessStoredLifecycle(cfg *config.Instance, meta document.Metadata, now time.Time) (LifecycleAssessment, error) {
-	policy, err := Load(cfg)
-	if err != nil {
-		return LifecycleAssessment{}, err
-	}
-	return assessLifecycle(policy, meta, now)
-}
-
-func RetrievalConstraintsForStored(cfg *config.Instance, meta document.Metadata) (RetrievalConstraints, error) {
-	policy, err := Load(cfg)
-	if err != nil {
-		return RetrievalConstraints{}, err
-	}
-	lifecycle := policy.Knowledge.Lifecycle
-	if lifecycle == nil {
-		return RetrievalConstraints{Active: true}, nil
-	}
-	value, exists, err := ExtraString(meta, lifecycle.Field)
-	if err != nil {
-		return RetrievalConstraints{}, err
-	}
-	if !exists || value == "" || value != strings.TrimSpace(value) {
-		return RetrievalConstraints{}, fmt.Errorf("knowledge property %s is invalid for retrieval", lifecycle.Field)
-	}
-	constraints := RetrievalConstraints{Active: !contains(lifecycle.InactiveValues, value)}
-	if lifecycle.ExcludeNotYetValid && lifecycle.ValidFromField != "" {
-		value, exists, _, dateErr := extraDate(meta, lifecycle.ValidFromField, time.Local)
-		if dateErr != nil {
-			return RetrievalConstraints{}, dateErr
-		}
-		if exists {
-			seconds := value.Unix()
-			constraints.NotBeforeUnix = &seconds
-		}
-	}
-	if lifecycle.ExcludeExpired && lifecycle.ValidUntilField != "" {
-		value, exists, dateOnly, dateErr := extraDate(meta, lifecycle.ValidUntilField, time.Local)
-		if dateErr != nil {
-			return RetrievalConstraints{}, dateErr
-		}
-		if exists {
-			seconds := endOfDate(value, dateOnly).Unix()
-			constraints.NotAfterUnix = &seconds
-		}
-	}
-	return constraints, nil
-}
-
-func assessLifecycle(policy *Policy, meta document.Metadata, now time.Time) (LifecycleAssessment, error) {
+// Lifecycle assesses the declared lifecycle and validity fields. Missing or
+// malformed values are treated as absent; Check reports them as warnings.
+func (p *Policy) Lifecycle(meta document.Metadata, now time.Time) LifecycleAssessment {
 	assessment := LifecycleAssessment{Warnings: []string{}}
-	if policy == nil || policy.Knowledge.Lifecycle == nil {
-		return assessment, nil
+	if p == nil || p.Knowledge.Lifecycle == nil {
+		return assessment
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	rule := policy.Knowledge.Lifecycle
-	value, ok, err := ExtraString(meta, rule.Field)
-	if err != nil {
-		return assessment, err
-	}
-	if !ok || strings.TrimSpace(value) == "" {
-		return assessment, fmt.Errorf("knowledge property %s is required for lifecycle assessment", rule.Field)
-	}
-	if value != strings.TrimSpace(value) {
-		return assessment, fmt.Errorf("knowledge property %s must not contain surrounding whitespace", rule.Field)
-	}
+	rule := p.Knowledge.Lifecycle
 	assessment.Field = rule.Field
-	assessment.Lifecycle = value
-	assessment.Inactive = contains(rule.InactiveValues, value)
-	assessment.Disputed = contains(rule.DisputedValues, value)
+	if value, _, err := ExtraString(meta, rule.Field); err == nil {
+		value = strings.TrimSpace(value)
+		assessment.Lifecycle = value
+		assessment.Inactive = contains(rule.InactiveValues, value)
+		assessment.Disputed = contains(rule.DisputedValues, value)
+	}
 	if assessment.Disputed {
-		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s has disputed %s %s", meta.ID, rule.Field, value))
+		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s has disputed %s %s", meta.ID, rule.Field, assessment.Lifecycle))
 	}
 	if assessment.Inactive {
-		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s has inactive %s %s and is included only for audit", meta.ID, rule.Field, value))
+		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s has inactive %s %s and is included only for audit", meta.ID, rule.Field, assessment.Lifecycle))
 	}
-	if rule.ValidFromField != "" {
-		if date, exists, dateOnly, dateErr := extraDate(meta, rule.ValidFromField, now.Location()); dateErr != nil {
-			return assessment, dateErr
-		} else if exists && now.Before(date) {
-			assessment.NotYetValid = true
-			assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s is not valid until %s", meta.ID, formatDate(date, dateOnly)))
-		}
+	if date, ok := lenientDate(meta, rule.ValidFromField, now.Location()); ok && now.Before(date) {
+		assessment.NotYetValid = true
+		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s is not valid until %s", meta.ID, date.Format("2006-01-02")))
 	}
-	if rule.ValidUntilField != "" {
-		if date, exists, dateOnly, dateErr := extraDate(meta, rule.ValidUntilField, now.Location()); dateErr != nil {
-			return assessment, dateErr
-		} else if exists && now.After(endOfDate(date, dateOnly)) {
-			assessment.Expired = true
-			assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s expired on %s", meta.ID, formatDate(date, dateOnly)))
-		}
+	if date, ok := lenientDate(meta, rule.ValidUntilField, now.Location()); ok && now.After(endOfDate(date)) {
+		assessment.Expired = true
+		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s expired on %s", meta.ID, date.Format("2006-01-02")))
 	}
-	if rule.ReviewAfterField != "" {
-		if date, exists, dateOnly, dateErr := extraDate(meta, rule.ReviewAfterField, now.Location()); dateErr != nil {
-			return assessment, dateErr
-		} else if exists && !now.Before(date) {
-			assessment.ReviewDue = true
-			assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s requires review since %s", meta.ID, formatDate(date, dateOnly)))
-		}
+	if date, ok := lenientDate(meta, rule.ReviewAfterField, now.Location()); ok && !now.Before(date) {
+		assessment.ReviewDue = true
+		assessment.Warnings = append(assessment.Warnings, fmt.Sprintf("knowledge %s requires review since %s", meta.ID, date.Format("2006-01-02")))
 	}
 	assessment.Warnings = SortedWarnings(assessment.Warnings)
-	return assessment, nil
+	return assessment
+}
+
+// RetrievalConstraints derives the index filter columns from lifecycle fields.
+func (p *Policy) RetrievalConstraints(meta document.Metadata) RetrievalConstraints {
+	constraints := RetrievalConstraints{Active: true}
+	if p == nil || p.Knowledge.Lifecycle == nil {
+		return constraints
+	}
+	rule := p.Knowledge.Lifecycle
+	if value, _, err := ExtraString(meta, rule.Field); err == nil {
+		constraints.Active = !contains(rule.InactiveValues, strings.TrimSpace(value))
+	}
+	if rule.ExcludeNotYetValid {
+		if date, ok := lenientDate(meta, rule.ValidFromField, time.Local); ok {
+			seconds := date.Unix()
+			constraints.NotBeforeUnix = &seconds
+		}
+	}
+	if rule.ExcludeExpired {
+		if date, ok := lenientDate(meta, rule.ValidUntilField, time.Local); ok {
+			seconds := endOfDate(date).Unix()
+			constraints.NotAfterUnix = &seconds
+		}
+	}
+	return constraints
+}
+
+func lenientDate(meta document.Metadata, key string, location *time.Location) (time.Time, bool) {
+	if key == "" {
+		return time.Time{}, false
+	}
+	value, exists, err := extraDate(meta, key, location)
+	return value, exists && err == nil
 }
 
 func ExtraString(meta document.Metadata, key string) (string, bool, error) {
@@ -553,7 +399,7 @@ func ExtraString(meta document.Metadata, key string) (string, bool, error) {
 	}
 	text, ok := value.(string)
 	if !ok {
-		return "", true, fmt.Errorf("knowledge property %s must be text", key)
+		return "", true, fmt.Errorf("property %s must be text", key)
 	}
 	return text, true, nil
 }
@@ -571,22 +417,21 @@ func ExtraStringList(meta document.Metadata, key string) ([]string, bool, error)
 		for _, item := range items {
 			text, ok := item.(string)
 			if !ok {
-				return nil, true, fmt.Errorf("knowledge property %s must be a list of text", key)
+				return nil, true, fmt.Errorf("property %s must be a list of text", key)
 			}
 			out = append(out, text)
 		}
 	default:
-		return nil, true, fmt.Errorf("knowledge property %s must be a list of text", key)
+		return nil, true, fmt.Errorf("property %s must be a list of text", key)
 	}
 	return out, true, nil
 }
 
 func ExtraDate(meta document.Metadata, key string) (time.Time, bool, error) {
-	value, exists, _, err := extraDate(meta, key, time.Local)
-	return value, exists, err
+	return extraDate(meta, key, time.Local)
 }
 
-func validateField(meta document.Metadata, rule FieldRule, policy *Policy, owner string) error {
+func validateField(meta document.Metadata, rule FieldRule, policy *Policy) error {
 	value, exists := meta.Extra[rule.Name]
 	required := rule.Required
 	if rule.RequiredWhen != nil {
@@ -595,7 +440,7 @@ func validateField(meta document.Metadata, rule FieldRule, policy *Policy, owner
 	}
 	if !exists || value == nil || (rule.Kind == "string" && strings.TrimSpace(fmt.Sprint(value)) == "") {
 		if required {
-			return fmt.Errorf("knowledge property %s is required by %s", rule.Name, owner)
+			return fmt.Errorf("property %s is required", rule.Name)
 		}
 		return nil
 	}
@@ -603,19 +448,19 @@ func validateField(meta document.Metadata, rule FieldRule, policy *Policy, owner
 	case "string":
 		text, ok := value.(string)
 		if !ok || text != strings.TrimSpace(text) || text == "" {
-			return fmt.Errorf("knowledge property %s must be non-empty trimmed text", rule.Name)
+			return fmt.Errorf("property %s must be non-empty trimmed text", rule.Name)
 		}
 	case "enum":
 		text, ok := value.(string)
 		if !ok || text != strings.TrimSpace(text) || text == "" {
-			return fmt.Errorf("knowledge property %s must be a declared text value", rule.Name)
+			return fmt.Errorf("property %s must be a declared text value", rule.Name)
 		}
 		values := rule.Values
 		if rule.ValuesFrom == "categories" {
 			values = policy.categoryNames()
 		}
 		if !contains(values, text) {
-			return fmt.Errorf("knowledge property %s value %q is not declared by %s", rule.Name, text, owner)
+			return fmt.Errorf("property %s value %q is not declared by the content pack", rule.Name, text)
 		}
 	case "string_list":
 		items, _, err := ExtraStringList(meta, rule.Name)
@@ -625,10 +470,10 @@ func validateField(meta document.Metadata, rule FieldRule, policy *Policy, owner
 		seen := map[string]bool{}
 		for _, item := range items {
 			if item == "" || item != strings.TrimSpace(item) {
-				return fmt.Errorf("knowledge property %s must contain non-empty trimmed text", rule.Name)
+				return fmt.Errorf("property %s must contain non-empty trimmed text", rule.Name)
 			}
 			if rule.Unique && seen[item] {
-				return fmt.Errorf("knowledge property %s must contain unique values", rule.Name)
+				return fmt.Errorf("property %s must contain unique values", rule.Name)
 			}
 			seen[item] = true
 		}
@@ -638,13 +483,13 @@ func validateField(meta document.Metadata, rule FieldRule, policy *Policy, owner
 		}
 	case "boolean":
 		if _, ok := value.(bool); !ok {
-			return fmt.Errorf("knowledge property %s must be boolean", rule.Name)
+			return fmt.Errorf("property %s must be boolean", rule.Name)
 		}
 	case "integer":
 		switch value.(type) {
 		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		default:
-			return fmt.Errorf("knowledge property %s must be an integer", rule.Name)
+			return fmt.Errorf("property %s must be an integer", rule.Name)
 		}
 	default:
 		return fmt.Errorf("content pack field %s has unsupported kind %q", rule.Name, rule.Kind)
@@ -656,8 +501,8 @@ func (p *Policy) validate() error {
 	if p.SchemaVersion != PolicySchemaVersion {
 		return fmt.Errorf("unsupported content pack schema_version %d", p.SchemaVersion)
 	}
-	if !namePattern.MatchString(p.Name) || !versionPattern.MatchString(p.Version) || strings.TrimSpace(p.GovernanceVersion) == "" || p.GovernanceVersion != strings.TrimSpace(p.GovernanceVersion) {
-		return errors.New("content pack name, version, or governance_version is invalid")
+	if !namePattern.MatchString(p.Name) || !versionPattern.MatchString(p.Version) {
+		return errors.New("content pack name or version is invalid")
 	}
 	var problems []error
 	categories := map[string]bool{}
@@ -921,10 +766,10 @@ func requireJSONEOF(decoder *json.Decoder) error {
 	return nil
 }
 
-func extraDate(meta document.Metadata, key string, location *time.Location) (time.Time, bool, bool, error) {
+func extraDate(meta document.Metadata, key string, location *time.Location) (time.Time, bool, error) {
 	value, exists := meta.Extra[key]
 	if !exists || value == nil {
-		return time.Time{}, false, false, nil
+		return time.Time{}, false, nil
 	}
 	if location == nil {
 		location = time.Local
@@ -932,18 +777,18 @@ func extraDate(meta document.Metadata, key string, location *time.Location) (tim
 	switch typed := value.(type) {
 	case time.Time:
 		if typed.Hour() != 0 || typed.Minute() != 0 || typed.Second() != 0 || typed.Nanosecond() != 0 {
-			return time.Time{}, true, false, fmt.Errorf("knowledge property %s must be YYYY-MM-DD", key)
+			return time.Time{}, true, fmt.Errorf("property %s must be YYYY-MM-DD", key)
 		}
-		return time.Date(typed.Year(), typed.Month(), typed.Day(), 0, 0, 0, 0, location), true, true, nil
+		return time.Date(typed.Year(), typed.Month(), typed.Day(), 0, 0, 0, 0, location), true, nil
 	case string:
 		if strings.TrimSpace(typed) == "" {
-			return time.Time{}, false, false, nil
+			return time.Time{}, false, nil
 		}
 		if parsed, err := time.ParseInLocation("2006-01-02", typed, location); err == nil {
-			return parsed, true, true, nil
+			return parsed, true, nil
 		}
 	}
-	return time.Time{}, true, false, fmt.Errorf("knowledge property %s must be YYYY-MM-DD", key)
+	return time.Time{}, true, fmt.Errorf("property %s must be YYYY-MM-DD", key)
 }
 
 func firstHeading(body []byte) string {
@@ -1001,19 +846,7 @@ func stripInlineCode(line string) string {
 	return out.String()
 }
 
-func bytesContains(data []byte, value string) bool { return strings.Contains(string(data), value) }
-
-func formatDate(value time.Time, dateOnly bool) string {
-	if dateOnly {
-		return value.Format("2006-01-02")
-	}
-	return value.Format(time.RFC3339)
-}
-
-func endOfDate(value time.Time, dateOnly bool) time.Time {
-	if !dateOnly {
-		return value
-	}
+func endOfDate(value time.Time) time.Time {
 	return time.Date(value.Year(), value.Month(), value.Day()+1, 0, 0, 0, 0, value.Location()).Add(-time.Nanosecond)
 }
 

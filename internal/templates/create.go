@@ -35,7 +35,6 @@ type CreateOptions struct {
 type CreateResult struct {
 	Template        ContentTemplate `json:"template"`
 	TemplateVersion string          `json:"template_version"`
-	ProposedID      string          `json:"proposed_knowledge_id,omitempty"`
 	Output          string          `json:"output"`
 	DryRun          bool            `json:"dry_run"`
 	Overwritten     bool            `json:"overwritten"`
@@ -49,11 +48,9 @@ var (
 	propertyNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 	variablePattern     = regexp.MustCompile(`\{\{[^{}]+\}\}`)
 	systemProperties    = map[string]bool{
-		"schema_version": true, "id": true, "type": true, "status": true,
+		"id": true, "type": true, "status": true, "attachments": true,
 		"captured_at": true, "published_at": true, "updated_at": true, "processed_at": true,
-		"payload": true, "payload_hash": true, "payload_bytes": true, "knowledge_ids": true, "lineage": true,
-		"content_hash": true, "media_type": true, "original_name": true,
-		"governance_version": true,
+		"payload": true, "knowledge_ids": true, "media_type": true, "original_name": true,
 	}
 )
 
@@ -183,21 +180,13 @@ func CreateDraft(cfg *config.Instance, opts CreateOptions) (*CreateResult, error
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	proposedID := ""
-	nextCommand := fmt.Sprintf("prepare a promotion manifest using %q, then run llm-wiki promote plan --manifest <file>", target)
-	if opts.Kind == "knowledge" {
-		proposedID, err = document.NewID("know", opts.Now)
-		if err != nil {
-			return nil, fmt.Errorf("generate proposed knowledge id: %w", err)
-		}
-		nextCommand = fmt.Sprintf("use proposed knowledge_id %s with draft %q in a promotion manifest, then run llm-wiki promote plan --manifest <file>", proposedID, target)
-	}
+	nextCommand := fmt.Sprintf("fill the draft, then run llm-wiki publish %q --dry-run and show the preview for confirmation", target)
 	if opts.Kind == "inbox" {
 		nextCommand = fmt.Sprintf("llm-wiki inbox add <input> --note-file %q", target)
 	}
 	result := &CreateResult{
 		Template: item, TemplateVersion: cfg.Template.Version,
-		ProposedID: proposedID, Output: target, DryRun: opts.DryRun, Overwritten: overwritten,
+		Output: target, DryRun: opts.DryRun, Overwritten: overwritten,
 		UnfilledFields:  unfilledFields(mapping),
 		PromptCount:     strings.Count(string(body), "llm-wiki:prompt"),
 		UnresolvedVars:  uniqueSorted(variablePattern.FindAllString(string(rendered), -1)),

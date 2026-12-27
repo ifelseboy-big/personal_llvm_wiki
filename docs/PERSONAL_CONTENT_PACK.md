@@ -6,7 +6,7 @@ personal 是数据驱动的 Vault 内容包，不是 Go Core 中的产品分支�
 
 - 四个 category 表示需求开发、个人学习、配置信息和业务知识领域。
 - 六个 type 按读者用途组织文档，category 与 type 正交；需求、方案和选择理由不强制分篇，个人操作与多人流程共用步骤结构，概念解释与学习所得共用知识笔记。
-- Capture、Organize、Publish、Maintain、Query 五个 Workflow 负责语义工作，CLI 负责安全边界。每个 Workflow 固定 Vault root、使用可复制执行的 JSON/no-interactive 命令，并定义授权与失败停止条件。
+- Capture、Organize、Maintain、Query 四个 Workflow 负责语义工作，CLI 负责安全写入与检索。每个 Workflow 固定 Vault root、使用可复制执行的 JSON/no-interactive 命令，并定义授权与失败停止条件。
 - 新增或修改分类、类型、字段、模板和 Workflow 只改内容包数据，不改 Go。
 
 ## 目录与所有权
@@ -19,13 +19,13 @@ personal 是数据驱动的 Vault 内容包，不是 Go Core 中的产品分支�
 
 `content-pack.json` 遵守 `schemas/content-pack.schema.json`，并唯一声明：
 
-- content pack/governance identity；
+- content pack identity（name 与 version）；
 - category 与 type；
 - 公共字段、类型字段、条件必填、关系、草稿默认关系和生命周期召回语义；
 - type 到模板的映射；
-- Capture、Organize、Publish、Maintain、Query Workflow 路由。
+- Capture、Organize、Maintain、Query Workflow 路由。
 
-Markdown 规则只能解释如何使用该文件，不维护第二份枚举。Core 必须严格拒绝 identity/version 不匹配、未知 type/category、字段规则失败或引用路径不安全的实例。
+Markdown 规则只能解释如何使用该文件，不维护第二份枚举。内容包文件本身结构错误或引用路径不安全时 Core 拒绝加载；对 Knowledge 的规则（未知 type/category、字段类型、条件必填、关系）只产生 warning，由人在发布预览或 `doctor` 中决定是否修改。内容包版本与实例记录不一致时只提示升级。
 
 ## 内容质量
 
@@ -39,13 +39,13 @@ Markdown 规则只能解释如何使用该文件，不维护第二份枚举。Co
 
 各模板以 `llm-wiki:prompt` 承载选型、填写与完成检查指引。发布前删除所有提示、空白占位、未使用的表格行与不适用的按需内容，保留可独立阅读的正文；来源应有精确定位，验证方法、计划与实际结果应明确区分。这些是内容编写与审查要求；类型字段仅由机器策略声明，不在 Go 中固定章节或类型语义。
 
-未知用户属性全链路保留。relation 属性保存稳定 `know_` ID；lineage 保存发布时 Inbox ID、payload hash、source 和 captured_at，均不依赖 Inbox 永久存在。
+未知用户属性全链路保留。relation 属性保存稳定 `know_` ID；`inbox_ids` 记录来源 Inbox，引用的附件随文档复制，均不依赖 Inbox 永久存在。`aliases` 写入同义词、缩写和中英文名，提升检索命中。
 
 ## Agent Workflow
 
-Vault `AGENTS.md` 必须根据机器策略路由，并把解析出的 Vault root 显式传给后续所有 CLI 命令。Capture 完整保存原始输入并正确处理 stdin/batch；Organize 从 `inbox show` 返回的规范路径读取 payload、用 CLI 返回的哈希构造 manifest，并选择正交 category/type；Publish 运行 plan/diff、展示完整冻结计划并停止，明确批准后才 apply；Maintain 检查阶段零写入，处理阶段先 Capture 维护依据并只通过 Promotion 改事实，reciprocal 关系变更在同一 Promotion 内闭合；Query 只使用 CLI 回读验证后的 Knowledge。
+Vault `AGENTS.md` 必须根据机器策略路由，把解析出的 Vault root 显式传给后续所有 CLI 命令，并写明唯一硬规则：写入 Knowledge 前必须经人确认。Capture 完整保存原始输入并正确处理 stdin/batch；Organize 从 `inbox show` 返回的路径读取材料，选择正交 category/type 写成草稿，运行 `publish --dry-run` 并完整展示预览后停止，人明确确认后才执行 `publish`；Maintain 检查阶段零写入，修正同样经过预览与确认；Query 只使用 `query`、`list`、`show` 返回的 Knowledge，不读取 Inbox。
 
-`template create` 返回 CLI 生成的 `proposed_knowledge_id`，供同一 Promotion 中的新建目标和 reciprocal 关系使用。`promote apply` 返回事务状态；Agent 不得隐藏 `files_committed`、索引失败或恢复 warning。
+新建知识的 ID 在发布时才生成；需要互相引用的新知识先发布，再用一次更新补齐关系。Agent 不得隐藏发布 warning、部分写入或索引失败。
 
 ## 独立性
 

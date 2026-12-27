@@ -6,38 +6,15 @@
   "$defs": {
     "inboxShowData": {
       "type": "object",
-      "required": [
-        "path",
-        "payload_path",
-        "item_hash",
-        "payload_hash",
-        "metadata",
-        "body"
-      ],
+      "required": ["path", "payload_path", "metadata", "body"],
       "properties": {
-        "path": {
-          "type": "string"
-        },
+        "path": { "type": "string" },
         "payload_path": {
           "type": "string",
           "description": "Current note path when self-contained; otherwise current attachment path."
         },
-        "item_hash": {
-          "type": "string",
-          "pattern": "^sha256:[0-9a-f]{64}$",
-          "description": "Full bytes from the same note read that produced body and metadata."
-        },
-        "payload_hash": {
-          "type": "string",
-          "pattern": "^sha256:[0-9a-f]{64}$",
-          "description": "Current normalized note body or attachment bytes. Not a capture-time invariant."
-        },
-        "metadata": {
-          "$ref": "frontmatter.schema.json#/oneOf/0"
-        },
-        "body": {
-          "type": "string"
-        }
+        "metadata": { "$ref": "frontmatter.schema.json#/oneOf/0" },
+        "body": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -72,7 +49,7 @@
     },
     "data": true,
     "warnings": { "type": "array", "items": { "type": "string" } },
-    "affected_files": { "type": "array", "items": { "type": "string" }, "description": "For inbox.add, includes each topic index once alongside captured notes and attachments. For promote.plan and promote.apply, includes frozen and published attachments respectively." },
+    "affected_files": { "type": "array", "items": { "type": "string" }, "description": "For inbox.add, includes each topic index once alongside captured notes and attachments. For publish, includes knowledge files, copied attachments, history versions, processed Inbox notes and the index." },
     "error": {
       "type": "object",
       "required": ["code", "message", "retryable"],

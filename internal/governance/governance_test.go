@@ -12,53 +12,53 @@ import (
 	"llm-wiki/internal/document"
 )
 
-const (
-	governanceInboxID = "inbox_01arz3ndektsv4rrffq69g5fav"
-	governanceKnowID  = "know_01arz3ndektsv4rrffq69g5faw"
-)
+const governanceKnowID = "know_01arz3ndektsv4rrffq69g5faw"
 
-func TestValidateForPromotionUsesDeclarativeContentPack(t *testing.T) {
+func TestCheckReportsContentPackRulesAsWarnings(t *testing.T) {
 	cfg := testConfig(t)
-	body := []byte("# Valid knowledge\n\nA self-contained conclusion without Inbox footnotes.\n")
+	policy := mustLoad(t, cfg)
+	body := []byte("# Valid knowledge\n\nA self-contained conclusion.\n")
 	doc := governedDoc(governanceKnowID, "Valid knowledge", body)
-	if err := ValidateForPromotion(cfg, doc, nil, time.Now()); err != nil {
-		t.Fatal(err)
+	if warnings := policy.Check(doc, nil, time.Now()); len(warnings) != 0 {
+		t.Fatalf("valid knowledge produced warnings: %v", warnings)
 	}
-	copyDoc := *doc
-	copyDoc.Metadata.GovernanceVersion = "test-governance-0"
-	if err := ValidateForPromotion(cfg, &copyDoc, nil, time.Now()); err == nil {
-		t.Fatal("old governance version was accepted")
-	}
-	copyDoc = *doc
-	copyDoc.Metadata.Extra = cloneExtra(doc.Metadata.Extra)
-	copyDoc.Metadata.Extra["category"] = "undeclared-domain"
-	if err := ValidateForPromotion(cfg, &copyDoc, nil, time.Now()); err == nil {
-		t.Fatal("undeclared category was accepted")
-	}
-	copyDoc = *doc
-	copyDoc.Body = []byte("# Different\n")
-	if err := ValidateForPromotion(cfg, &copyDoc, nil, time.Now()); err == nil {
-		t.Fatal("title/H1 mismatch was accepted")
+	for name, mutate := range map[string]func(*document.Document){
+		"undeclared category": func(d *document.Document) { d.Metadata.Extra["category"] = "undeclared-domain" },
+		"undeclared type":     func(d *document.Document) { d.Metadata.Type = "unknown" },
+		"title/H1 mismatch":   func(d *document.Document) { d.Body = []byte("# Different\n") },
+		"template variable":   func(d *document.Document) { d.Body = []byte("# Valid knowledge\n\n{{date}}\n") },
+		"prompt comment":      func(d *document.Document) { d.Body = []byte("# Valid knowledge\n\n<!-- llm-wiki:prompt fill -->\n") },
+		"missing footnote":    func(d *document.Document) { d.Body = []byte("# Valid knowledge\n\nClaim[^1].\n") },
+		"missing required":    func(d *document.Document) { delete(d.Metadata.Extra, "description") },
+		"bad date":            func(d *document.Document) { d.Metadata.Extra["review_on"] = "tomorrow" },
+	} {
+		copyDoc := *doc
+		copyDoc.Metadata.Extra = cloneExtra(doc.Metadata.Extra)
+		mutate(&copyDoc)
+		if warnings := policy.Check(&copyDoc, nil, time.Now()); len(warnings) == 0 {
+			t.Fatalf("%s produced no warning", name)
+		}
 	}
 }
 
 func TestContentPackAddsTypeCategoryAndFieldWithoutGoChanges(t *testing.T) {
 	cfg := testConfig(t)
+	policy := mustLoad(t, cfg)
 	doc := governedDoc(governanceKnowID, "Data only extension", []byte("# Data only extension\n\nValidated by test content-pack data.\n"))
-	if err := ValidateStored(cfg, doc, time.Now()); err != nil {
-		t.Fatalf("data-declared type/category/field was rejected: %v", err)
+	if warnings := policy.Check(doc, nil, time.Now()); len(warnings) != 0 {
+		t.Fatalf("data-declared type/category/field was flagged: %v", warnings)
 	}
 	doc.Metadata.Extra["confidence"] = "guessed"
-	if err := ValidateStored(cfg, doc, time.Now()); err == nil {
-		t.Fatal("data-declared enum rule was not enforced")
+	if warnings := policy.Check(doc, nil, time.Now()); len(warnings) != 1 || !strings.Contains(warnings[0], "confidence") {
+		t.Fatalf("data-declared enum rule was not reported: %v", warnings)
 	}
 }
 
-func TestContentPackIdentityMismatchIsRejected(t *testing.T) {
+func TestContentPackVersionDifferenceDoesNotBlockLoading(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Template.Version = "1.0.1"
-	if _, err := Load(cfg); err == nil {
-		t.Fatal("content pack identity mismatch was accepted")
+	if _, err := Load(cfg); err != nil {
+		t.Fatalf("content pack version difference blocked loading: %v", err)
 	}
 }
 
@@ -127,43 +127,70 @@ func TestContentPackRejectsSymlinkedPolicyAndReferences(t *testing.T) {
 
 func TestRelationsUseStableKnowledgeIDs(t *testing.T) {
 	cfg := testConfig(t)
+	policy := mustLoad(t, cfg)
 	targetID := "know_01arz3ndektsv4rrffq69g5fax"
 	target := governedDoc(targetID, "Target", []byte("# Target\n\nTarget body.\n"))
-	writeKnowledge(t, cfg, target)
 	source := governedDoc(governanceKnowID, "Source", []byte("# Source\n\nSource body.\n"))
+	known := map[string]*document.Document{targetID: target, governanceKnowID: source}
 	source.Metadata.Extra["related"] = []string{targetID}
-	relations, err := ValidateRelations(cfg, source)
-	if err != nil || len(relations) != 1 || relations[0].Target.Metadata.ID != targetID {
-		t.Fatalf("stable relation failed: %#v %v", relations, err)
+	if warnings := policy.Check(source, known, time.Now()); len(warnings) != 0 {
+		t.Fatalf("stable relation was flagged: %v", warnings)
 	}
 	source.Metadata.Extra["related"] = []string{"[[knowledge/record/target--" + targetID + "|Target]]"}
-	if _, err := ValidateRelations(cfg, source); err == nil || !strings.Contains(err.Error(), "knowledge id") {
-		t.Fatalf("wikilink remained authoritative: %v", err)
+	if warnings := policy.Check(source, known, time.Now()); len(warnings) != 1 || !strings.Contains(warnings[0], "knowledge id") {
+		t.Fatalf("wikilink was not reported: %v", warnings)
+	}
+	source.Metadata.Extra["related"] = []string{"know_01arz3ndektsv4rrffq69g5fay"}
+	if warnings := policy.Check(source, known, time.Now()); len(warnings) != 1 || !strings.Contains(warnings[0], "does not exist") {
+		t.Fatalf("missing target was not reported: %v", warnings)
 	}
 }
 
-func TestPromotionRelationsCanResolveProspectiveTargets(t *testing.T) {
+func TestReciprocalRelationsAreWarnings(t *testing.T) {
 	cfg := testConfig(t)
-	leftID := governanceKnowID
-	rightID := "know_01arz3ndektsv4rrffq69g5fax"
-	left := governedDoc(leftID, "Left", []byte("# Left\n\nLeft.\n"))
-	right := governedDoc(rightID, "Right", []byte("# Right\n\nRight.\n"))
-	left.Metadata.Extra["related"] = []string{rightID}
-	prospective := map[string]*document.Document{leftID: left, rightID: right}
-	if err := ValidateForPromotion(cfg, left, prospective, time.Now()); err != nil {
-		t.Fatal(err)
+	policy := mustLoad(t, cfg)
+	newID, oldID := governanceKnowID, "know_01arz3ndektsv4rrffq69g5fax"
+	newer := governedDoc(newID, "Newer", []byte("# Newer\n"))
+	older := governedDoc(oldID, "Older", []byte("# Older\n"))
+	newer.Metadata.Extra["replaces"] = []string{oldID}
+	known := map[string]*document.Document{newID: newer, oldID: older}
+	if warnings := policy.Check(newer, known, time.Now()); len(warnings) != 1 || !strings.Contains(warnings[0], "replaced_by") {
+		t.Fatalf("missing reciprocal was not reported: %v", warnings)
+	}
+	older.Metadata.Extra["replaced_by"] = []string{newID}
+	if warnings := policy.Check(newer, known, time.Now()); len(warnings) != 0 {
+		t.Fatalf("symmetric relation was flagged: %v", warnings)
 	}
 }
 
-func TestLifecycleWarningsUseDeclaredFieldsAndValues(t *testing.T) {
+func TestLifecycleUsesDeclaredFieldsAndToleratesMissingValues(t *testing.T) {
 	cfg := testConfig(t)
+	policy := mustLoad(t, cfg)
 	meta := governedDoc(governanceKnowID, "Fact", []byte("# Fact\n")).Metadata
 	meta.Extra["state"] = "contested"
 	meta.Extra["review_on"] = "2026-01-01"
-	assessment, err := AssessStoredLifecycle(cfg, meta, time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC))
-	if err != nil || assessment.Field != "state" || assessment.Lifecycle != "contested" || !assessment.Disputed || !assessment.ReviewDue || len(assessment.Warnings) != 2 {
-		t.Fatalf("unexpected assessment %#v %v", assessment, err)
+	assessment := policy.Lifecycle(meta, time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC))
+	if assessment.Field != "state" || assessment.Lifecycle != "contested" || !assessment.Disputed || !assessment.ReviewDue || len(assessment.Warnings) != 2 {
+		t.Fatalf("unexpected assessment %#v", assessment)
 	}
+	meta.Extra["state"] = "retired"
+	if policy.RetrievalConstraints(meta).Active {
+		t.Fatal("inactive lifecycle value stayed retrievable")
+	}
+	delete(meta.Extra, "state")
+	meta.Extra["review_on"] = "not a date"
+	if !policy.RetrievalConstraints(meta).Active || policy.Lifecycle(meta, time.Now()).Inactive {
+		t.Fatal("missing or malformed lifecycle values must not hide knowledge")
+	}
+}
+
+func mustLoad(t *testing.T, cfg *config.Instance) *Policy {
+	t.Helper()
+	policy, err := Load(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return policy
 }
 
 func testConfig(t *testing.T) *config.Instance {
@@ -185,7 +212,7 @@ func testConfig(t *testing.T) *config.Instance {
 		t.Fatal(err)
 	}
 	policy := Policy{
-		SchemaVersion: PolicySchemaVersion, Name: "test-pack", Version: "1.0.0", GovernanceVersion: "test-governance-1",
+		SchemaVersion: PolicySchemaVersion, Name: "test-pack", Version: "1.0.0",
 		Categories: []NamedDefinition{{Name: "experimental-domain", Description: "A category added only in test data"}},
 		Types:      []TypeRule{{Name: "record", Description: "A type added only in test data", Template: "templates/knowledge/record.md", Fields: []FieldRule{{Name: "confidence", Kind: "enum", Required: true, Values: []string{"verified", "estimated"}}}}},
 		Knowledge: KnowledgeRules{
@@ -213,27 +240,12 @@ func testConfig(t *testing.T) *config.Instance {
 
 func governedDoc(id, title string, body []byte) *document.Document {
 	return &document.Document{Metadata: document.Metadata{
-		SchemaVersion: document.CurrentSchema, ID: id, Type: "record", Title: title, Status: "published",
-		PublishedAt: "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z", ContentHash: document.HashBytes(body),
-		GovernanceVersion: "test-governance-1",
-		Lineage:           []document.LineageRef{{InboxID: governanceInboxID, PayloadHash: document.HashBytes([]byte("payload")), Source: "test", CapturedAt: "2026-08-08T00:00:00Z"}},
+		ID: id, Type: "record", Title: title,
+		PublishedAt: "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z",
 		Extra: map[string]any{
 			"category": "experimental-domain", "description": "Description", "state": "current", "confidence": "verified",
 		},
 	}, Body: body}
-}
-
-func writeKnowledge(t *testing.T, cfg *config.Instance, doc *document.Document) {
-	t.Helper()
-	dir := filepath.Join(cfg.KnowledgeDir(), doc.Metadata.Type)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, document.Slug(doc.Metadata.Title)+"--"+doc.Metadata.ID+".md")
-	if err := document.Write(path, doc.Metadata, doc.Body); err != nil {
-		t.Fatal(err)
-	}
-	doc.Path = path
 }
 
 func cloneExtra(source map[string]any) map[string]any {

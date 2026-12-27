@@ -57,55 +57,55 @@ func TestPersonalContentPackDeclaresOrthogonalDomainsTypesAndWorkflows(t *testin
 			t.Fatalf("installed template name %s resolves differently: %#v %v", name, installed, err)
 		}
 	}
-	if len(policy.Workflows) != 5 {
-		t.Fatalf("personal content pack must route five workflows: %#v", policy.Workflows)
+	if len(policy.Workflows) != 4 {
+		t.Fatalf("personal content pack must route four workflows: %#v", policy.Workflows)
 	}
 }
 
-func TestPersonalTemplatesExposeInboxPromotionAndOptionalViews(t *testing.T) {
+func TestPersonalTemplatesExposeConfirmedPublishAndOptionalViews(t *testing.T) {
 	manifest, err := templates.LoadManifest("personal")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manifest.Version != "2.0.2" || manifest.ContentPack != "content-pack.json" {
+	if manifest.Version != "3.0.0" || manifest.ContentPack != "content-pack.json" {
 		t.Fatalf("unexpected personal template version %s", manifest.Version)
 	}
 	agents, err := templates.ReadFile("personal", "AGENTS.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(agents), "`knowledge/` 中由 `promote apply` 写入的 Markdown 是唯一可信事实源") ||
-		!strings.Contains(string(agents), "Inbox -> Promotion -> Knowledge") ||
-		!strings.Contains(string(agents), "禁止直接创建、修改、移动或删除 `knowledge/` 文件") ||
-		!strings.Contains(string(agents), "用户只要求检查、解释或预览时不得生成草稿") ||
-		!strings.Contains(string(agents), "--wiki <vault-root> --json --no-interactive") {
-		t.Fatalf("personal AGENTS.md omitted its management-only or retrieval boundary: %s", agents)
+	for _, required := range []string{
+		"写入 Knowledge 前必须经人确认", "publish <draft.md>... --dry-run", "明确确认", "Agent 不得直接创建、修改、移动或删除 `knowledge/` 文件",
+		"--wiki <vault-root> --json --no-interactive",
+	} {
+		if !strings.Contains(string(agents), required) {
+			t.Fatalf("personal AGENTS.md omitted %q: %s", required, agents)
+		}
 	}
 	workflowRequirements := map[string][]string{
-		"capture":  {"stdin 输入时必须提供", "--name <name>", "--summary", "index.md", "--batch-manifest", "相同 title", "docs/", "attachments/", "不得自动添加 `--allow-sensitive`"},
-		"organize": {"规范 `payload_path`", "`content_hash` 和 `file_hash`", "`proposed_knowledge_id`", "Organize 不运行 `promote plan/apply`"},
-		"publish":  {"plan hash 完全一致", "然后停止", "`transaction_state`", "不得重建一个“相似计划”沿用旧批准"},
-		"maintain": {"检查阶段", "零写入", "通过 Capture 保存为 pending Inbox", "同一 Promotion"},
-		"query":    {"没有足够的已发布证据", "Query 零写入", "`RECOVERY_REQUIRED`"},
+		"capture":  {"stdin 输入时必须提供", "--name <name>", "--summary", "--batch-manifest", "相同 title", "不得自动添加 `--allow-sensitive`", "保存查询回答"},
+		"organize": {"`payload_path`", "`inbox_ids`", "`aliases`", "--dry-run", "然后停止，等待确认", "重新预览"},
+		"maintain": {"检查阶段", "零写入", "预览与确认"},
+		"query":    {"两三组检索词", "llm-wiki list", "没有足够的已发布知识", "转 Capture"},
 	}
-	for _, workflow := range []string{"capture", "organize", "publish", "maintain", "query"} {
+	for workflow, requirements := range workflowRequirements {
 		content, err := templates.ReadFile("personal", "workflows/"+workflow+".md")
 		if err != nil {
 			t.Fatalf("personal template omitted %s workflow: %v", workflow, err)
 		}
-		for _, required := range workflowRequirements[workflow] {
+		for _, required := range requirements {
 			if !strings.Contains(string(content), required) {
 				t.Fatalf("%s workflow omitted executable contract %q: %s", workflow, required, content)
 			}
 		}
 	}
-	promoteRule, err := templates.ReadFile("personal", "rules/promote.md")
+	publishRule, err := templates.ReadFile("personal", "rules/publish.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"\"operation\": \"create\"", "\"operation\": \"update\"", "\"base_content_hash\"", "\"base_file_hash\"", "`proposed_knowledge_id`"} {
-		if !strings.Contains(string(promoteRule), required) {
-			t.Fatalf("promotion rule omitted manifest contract %q: %s", required, promoteRule)
+	for _, required := range []string{"inbox_ids:", "--dry-run", "没有 `id` 的草稿新建", "带 `id` 的草稿更新", ".llm-wiki/history/"} {
+		if !strings.Contains(string(publishRule), required) {
+			t.Fatalf("publish rule omitted %q: %s", required, publishRule)
 		}
 	}
 	for _, name := range []string{"plan", "guide", "note", "config", "rule", "review"} {
@@ -173,11 +173,8 @@ func TestCreateDraftRendersSafelyAndProtectsManagedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.TemplateVersion != "2.0.2" || !strings.Contains(result.NextCommandHint, "promote plan") {
+	if result.TemplateVersion != "3.0.0" || !strings.Contains(result.NextCommandHint, "llm-wiki publish") || !strings.Contains(result.NextCommandHint, "--dry-run") {
 		t.Fatalf("unexpected result: %#v", result)
-	}
-	if !document.ValidID("know", result.ProposedID) || !strings.Contains(result.NextCommandHint, result.ProposedID) {
-		t.Fatalf("knowledge draft omitted its CLI-generated proposed id: %#v", result)
 	}
 	b, err := os.ReadFile(output)
 	if err != nil {
@@ -187,7 +184,7 @@ func TestCreateDraftRendersSafelyAndProtectsManagedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.Title != title || !strings.Contains(string(body), "# "+title) {
+	if meta.ID != "" || meta.Title != title || !strings.Contains(string(body), "# "+title) {
 		t.Fatalf("title was not rendered safely: %#v %q", meta.Title, body)
 	}
 	if got, ok := meta.Extra["applies_to"].([]any); !ok || len(got) != 2 {
@@ -218,15 +215,12 @@ func TestCreateDraftRendersSafelyAndProtectsManagedPaths(t *testing.T) {
 	if !strings.Contains(inboxResult.NextCommandHint, "inbox add") || !strings.Contains(inboxResult.NextCommandHint, "--note-file") {
 		t.Fatalf("inbox template returned wrong next command: %s", inboxResult.NextCommandHint)
 	}
-	if inboxResult.ProposedID != "" {
-		t.Fatalf("inbox draft unexpectedly received a knowledge id: %#v", inboxResult)
-	}
 	if _, err := templates.ReadContent(cfg, "knowledge", "../../note"); err == nil {
 		t.Fatal("template name traversal was silently normalized")
 	}
 }
 
-func TestPersonalKnowledgeDraftsRenderAndRequirePromptResolution(t *testing.T) {
+func TestPersonalKnowledgeDraftsRenderAndFlagUnresolvedPrompts(t *testing.T) {
 	initialized, err := vault.Init(vault.InitOptions{Path: filepath.Join(t.TempDir(), "wiki"), Name: "knowledge-drafts", Template: "personal"})
 	if err != nil {
 		t.Fatal(err)
@@ -276,22 +270,21 @@ func TestPersonalKnowledgeDraftsRenderAndRequirePromptResolution(t *testing.T) {
 			if len(prompts) == 0 || result.PromptCount != len(prompts) || preview.PromptCount != result.PromptCount {
 				t.Fatalf("prompt blocks or preview counts differ: blocks=%d actual=%d preview=%d", len(prompts), result.PromptCount, preview.PromptCount)
 			}
-			meta.ID = result.ProposedID
-			meta.GovernanceVersion = policy.GovernanceVersion
+			meta.ID = "know_01arz3ndektsv4rrffq69g5faw"
 			doc := &document.Document{Metadata: meta, Body: body}
-			if err := governance.ValidateForPromotion(cfg, doc, nil, now); err == nil {
-				t.Fatal("unresolved template prompts passed promotion governance")
+			if warnings := policy.Check(doc, nil, now); len(warnings) == 0 {
+				t.Fatal("unresolved template prompts produced no warning")
 			}
 			// Check the machine contract after prompt removal, not editorial completeness.
 			doc.Body = promptPattern.ReplaceAll(body, nil)
-			if err := governance.ValidateForPromotion(cfg, doc, nil, now); err != nil {
-				t.Fatalf("rendered template has a non-prompt governance failure: %v", err)
+			if warnings := policy.Check(doc, nil, now); len(warnings) != 0 {
+				t.Fatalf("rendered template has non-prompt warnings: %v", warnings)
 			}
 		})
 	}
 }
 
-func TestPersonalContentPackRejectsRemovedTypesAndGovernance(t *testing.T) {
+func TestPersonalContentPackFlagsRemovedTypes(t *testing.T) {
 	initialized, err := vault.Init(vault.InitOptions{Path: filepath.Join(t.TempDir(), "wiki"), Name: "removed-types", Template: "personal"})
 	if err != nil {
 		t.Fatal(err)
@@ -304,13 +297,13 @@ func TestPersonalContentPackRejectsRemovedTypesAndGovernance(t *testing.T) {
 	now := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	doc := &document.Document{
 		Metadata: document.Metadata{
-			Type: "note", Title: "Current note", GovernanceVersion: policy.GovernanceVersion,
+			ID: "know_01arz3ndektsv4rrffq69g5faw", Type: "note", Title: "Current note",
 			Extra: map[string]any{"category": "learning", "description": "Current contract", "lifecycle": "current"},
 		},
 		Body: []byte("# Current note\n\nSelf-contained test content.\n"),
 	}
-	if err := governance.ValidateForPromotion(cfg, doc, nil, now); err != nil {
-		t.Fatal(err)
+	if warnings := policy.Check(doc, nil, now); len(warnings) != 0 {
+		t.Fatal(warnings)
 	}
 	for _, name := range []string{"requirement", "design", "decision", "runbook", "business-process", "learning-note", "concept", "configuration", "business-rule", "retrospective"} {
 		t.Run(name, func(t *testing.T) {
@@ -328,15 +321,10 @@ func TestPersonalContentPackRejectsRemovedTypesAndGovernance(t *testing.T) {
 			}
 			removed := *doc
 			removed.Metadata.Type = name
-			if err := governance.ValidateForPromotion(cfg, &removed, nil, now); err == nil {
-				t.Fatal("removed type passed promotion governance")
+			if warnings := policy.Check(&removed, nil, now); len(warnings) == 0 {
+				t.Fatal("removed type produced no warning")
 			}
 		})
-	}
-	oldGovernance := *doc
-	oldGovernance.Metadata.GovernanceVersion = "personal-1.0.0"
-	if err := governance.ValidateStored(cfg, &oldGovernance, now); err == nil {
-		t.Fatal("non-current governance version was accepted")
 	}
 }
 
@@ -383,11 +371,8 @@ func TestWikiContentPackAddsCategoryTypeAndTemplateUsingDataOnly(t *testing.T) {
 	relatedID := "know_01arz3ndektsv4rrffq69g5faa"
 	relatedBody := []byte("# Existing\n")
 	relatedMeta := document.Metadata{
-		ID: relatedID, Type: "field-note", Title: "Existing", Status: "published",
-		PublishedAt: "2026-08-09T00:00:00Z", UpdatedAt: "2026-08-09T00:00:00Z", ContentHash: document.HashBytes(relatedBody),
-		GovernanceVersion: policy.GovernanceVersion,
-		Lineage:           []document.LineageRef{{InboxID: "inbox_01arz3ndektsv4rrffq69g5fav", PayloadHash: document.HashBytes([]byte("payload")), Source: "test", CapturedAt: "2026-08-08T00:00:00Z"}},
-		Extra:             map[string]any{"category": "research-domain", "description": "Existing", "lifecycle": "current", "confidence": "observed"},
+		ID: relatedID, Type: "field-note", Title: "Existing",
+		Extra: map[string]any{"category": "research-domain", "description": "Existing", "lifecycle": "current", "confidence": "observed"},
 	}
 	relatedPath := filepath.Join(cfg.KnowledgeDir(), "field-note", "existing--"+relatedID+".md")
 	if err := document.Write(relatedPath, relatedMeta, relatedBody); err != nil {

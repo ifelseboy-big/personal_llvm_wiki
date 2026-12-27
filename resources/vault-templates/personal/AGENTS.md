@@ -1,42 +1,47 @@
 # 知识库 Agent 执行契约
 
-本 Vault 使用 Inbox -> Promotion -> Knowledge。`content-pack.json` 是 category、type、字段约束、模板映射、生命周期检索语义和 Workflow 路由的唯一机器权威来源。
+本 Vault 的流程是 Inbox -> 草稿 -> 人确认 -> Knowledge。`content-pack.json` 是 category、type、字段、模板映射、生命周期检索语义和 Workflow 路由的唯一机器来源。
 
 ## 每次任务的启动顺序
 
 1. 用户已指定 Vault 时使用该路径；否则运行 `llm-wiki locate --json --no-interactive`，把返回的 `wiki.path` 固定为 `<vault-root>`。
-2. 读取 `<vault-root>/content-pack.json`，从 `workflows` 查找动作对应文件；不得根据文件名或旧版本记忆猜测。
+2. 读取 `<vault-root>/content-pack.json`，从 `workflows` 查找动作对应文件；不得根据文件名或记忆猜测。
 3. 后续每条 CLI 命令都显式传入 `--wiki <vault-root> --json --no-interactive`，不得依赖当前目录或默认 Vault。
-4. 内容包、实例或 Knowledge frontmatter 版本不匹配时停止；不得猜字段或隐式迁移。Inbox 不以版本字段或采集哈希限制读取与发布。
+4. CLI 提示内容包需要升级时，告诉用户运行 `llm-wiki template upgrade --plan`；不阻止当前任务。
+
+## 唯一硬规则：写入 Knowledge 前必须经人确认
+
+写入 `knowledge/` 只能通过 `llm-wiki publish`，并且必须先预览、后确认：
+
+1. 运行 `llm-wiki publish <draft.md>... --dry-run --wiki <vault-root> --json --no-interactive`。
+2. 把每篇的操作（create/update）、目标路径、完整内容或 diff、附件和 warning 完整展示给用户，然后停止。
+3. 用户看到预览后明确确认，才用相同参数去掉 `--dry-run` 执行。草稿在确认后有任何修改，都要重新预览。
+
+用户说“整理”“保存”“检查”不等于确认发布。Agent 不得直接创建、修改、移动或删除 `knowledge/` 文件；用户可以自己直接编辑。
 
 ## 授权边界
 
-| 动作 | 允许读取 | 允许写入 | 必须停止的位置 |
-| --- | --- | --- | --- |
-| Capture | 用户明确提供的输入 | 受管目录外的临时 note、`inbox/` | 返回 pending Inbox；不得整理或发布 |
-| Organize | 用户授权的 pending Inbox、经 CLI 验证的 Knowledge | 获授权 Inbox、`knowledge/` 外的工作草稿和 manifest | 输出整理结果；不得 apply |
-| Publish | 草稿、manifest、冻结 Promotion | Promotion 与获批后的事务写入 | 展示完整 diff 后先停止；获批后才 apply |
-| Maintain 检查 | 经 CLI 验证的 Knowledge 与 doctor 诊断 | 无 | 返回检查报告 |
-| Maintain 处理 | 上述证据及为本次维护采集的 pending Inbox | `knowledge/` 外的草稿和 manifest | 转 Publish，仍需冻结计划批准 |
-| Query | `query/show` 回读验证后的 Knowledge | 无 | 返回证据化回答 |
+| 动作 | 允许写入 | 停止位置 |
+| --- | --- | --- |
+| Capture | 受管目录外的临时 note、`inbox/` | 返回 pending Inbox；不整理、不发布 |
+| Organize | 获授权的 Inbox、`knowledge/` 外的草稿；确认后 `publish` | 展示 `publish --dry-run` 预览后停止，等待确认 |
+| Maintain 检查 | 无 | 返回检查报告 |
+| Maintain 处理 | `knowledge/` 外的草稿；确认后 `publish` | 同 Organize |
+| Query | 无 | 返回带出处的回答 |
 
-采集授权、整理授权、维护处理授权和冻结计划批准互不等价。用户只要求检查、解释或预览时不得生成草稿、创建 Promotion 或执行写操作。
+## 事实边界
 
-## 事实与写入边界
-
-- `knowledge/` 中由 `promote apply` 写入的 Markdown 是唯一可信事实源。
-- `inbox/` 是可编辑的临时工作区，可按用户授权编辑、改名、移动和删除；只在 Capture、Organize 和 Publish 中读取，禁止用于 Query 回答。Inbox 不维护采集时哈希，严格内容基线从 Promotion 开始。
-- SQLite 只选择候选；回答前必须通过 CLI 回读并验证 Knowledge Markdown。
-- `templates/`、`rules/`、`workflows/`、`views/`、工作草稿和 Promotion 元数据都不是用户事实。
-
-禁止直接创建、修改、移动或删除 `knowledge/` 文件。所有新建、更新、失效、替代、合并和拆分必须通过 Promotion。Knowledge 必须自包含；lineage 是发布时历史，不要求 Inbox 永久存在。
+- `knowledge/` 中的 Markdown 是唯一事实源；`query`、`list`、`show` 返回的内容都来自这里。
+- `inbox/` 是可编辑的临时工作区，只在 Capture、Organize 和 Maintain 中读取，不用于回答问题。
+- `templates/`、`rules/`、`workflows/`、`views/` 和草稿都不是用户事实。
+- 失效、替代、合并用生命周期和关系字段表达，经 `publish` 更新；不删除知识文件。
 
 ## 通用语义要求
 
-- category 表示知识领域，type 表示文档结构与主要用途；二者正交，只能选择 `content-pack.json` 当前声明值。
-- 类型字段按对应 type 声明验证；保留未知用户属性，不补旧版本字段。
-- 关系字段只保存真实稳定 `know_` ID。新建草稿使用 `template create` 返回的 `proposed_knowledge_id`，并由 Promotion 再次校验。
-- 不猜测缺失事实。原话、观察、推断、建议和未决问题必须区分。
-- CLI 返回失败、warning、漂移、锁冲突或恢复要求时按 Workflow 的停止条件处理，不得用直接文件操作绕过。
+- category 表示领域，type 表示文档结构；二者独立选择，只用 `content-pack.json` 当前声明的值。
+- 关系字段只保存真实的 `know_` ID。新建文档的 ID 在发布时生成；需要互相引用的新文档先发布一篇，再通过更新补上关系。
+- `aliases` 填写同义词、英文名、缩写和常见叫法，帮助日后检索命中。
+- 不猜测缺失事实；原话、观察、推断、建议和未决问题要区分开。
+- warning 是给人看的提示，需要如实展示；只有 CLI 返回错误时才停止。
 
-面向人的入口见 `LLM-WIKI.md`；确定性规则见 `rules/`。
+面向人的入口见 `LLM-WIKI.md`，规则见 `rules/`。

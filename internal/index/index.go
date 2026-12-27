@@ -16,66 +16,61 @@ import (
 
 	"llm-wiki/internal/config"
 	"llm-wiki/internal/document"
-	"llm-wiki/internal/fsutil"
 	"llm-wiki/internal/governance"
 	"llm-wiki/internal/sqlite3simple"
 	"llm-wiki/internal/vault"
 )
 
 const (
-	SchemaVersion       = 1
+	SchemaVersion       = 2
 	QueryPlannerVersion = "1"
 )
 
-type RebuildResult struct {
-	Path      string         `json:"path"`
-	Documents map[string]int `json:"documents"`
-	Chunks    int            `json:"chunks"`
-	RebuiltAt string         `json:"rebuilt_at"`
-}
-
 type Status struct {
-	Exists              bool           `json:"exists"`
-	SchemaVersion       int            `json:"schema_version,omitempty"`
-	BuiltAt             string         `json:"built_at,omitempty"`
-	Tokenizer           string         `json:"tokenizer,omitempty"`
-	TokenizerVersion    string         `json:"tokenizer_version,omitempty"`
-	TokenizerCommit     string         `json:"tokenizer_commit,omitempty"`
-	QueryPlannerVersion string         `json:"query_planner_version,omitempty"`
-	ContentPackName     string         `json:"content_pack_name,omitempty"`
-	ContentPackVersion  string         `json:"content_pack_version,omitempty"`
-	GovernanceVersion   string         `json:"governance_version,omitempty"`
-	ContentPackHash     string         `json:"content_pack_hash,omitempty"`
-	Documents           map[string]int `json:"documents,omitempty"`
-	Chunks              int            `json:"chunks,omitempty"`
-	Path                string         `json:"path"`
+	Exists              bool   `json:"exists"`
+	SchemaVersion       int    `json:"schema_version,omitempty"`
+	BuiltAt             string `json:"built_at,omitempty"`
+	Tokenizer           string `json:"tokenizer,omitempty"`
+	TokenizerVersion    string `json:"tokenizer_version,omitempty"`
+	TokenizerCommit     string `json:"tokenizer_commit,omitempty"`
+	QueryPlannerVersion string `json:"query_planner_version,omitempty"`
+	ContentPackHash     string `json:"content_pack_hash,omitempty"`
+	Documents           int    `json:"documents"`
+	Chunks              int    `json:"chunks"`
+	Path                string `json:"path"`
 }
 
+// UpdateResult reports one synchronization between Knowledge files and the
+// index. Files that cannot be indexed are skipped and reported in Warnings.
 type UpdateResult struct {
-	Mode        string `json:"mode"`
-	DryRun      bool   `json:"dry_run"`
-	Added       int    `json:"added"`
-	Changed     int    `json:"changed"`
-	Deleted     int    `json:"deleted"`
-	Unchanged   int    `json:"unchanged"`
-	Documents   int    `json:"documents"`
-	Chunks      int    `json:"chunks"`
-	UpdatedAt   string `json:"updated_at"`
-	FullRebuild bool   `json:"full_rebuild"`
+	Mode        string   `json:"mode"`
+	DryRun      bool     `json:"dry_run"`
+	Added       int      `json:"added"`
+	Changed     int      `json:"changed"`
+	Deleted     int      `json:"deleted"`
+	Unchanged   int      `json:"unchanged"`
+	Skipped     int      `json:"skipped"`
+	Documents   int      `json:"documents"`
+	Chunks      int      `json:"chunks"`
+	UpdatedAt   string   `json:"updated_at"`
+	FullRebuild bool     `json:"full_rebuild"`
+	Warnings    []string `json:"-"`
 }
 
 type Candidate struct {
-	KnowledgeID        string  `json:"knowledge_id"`
-	Path               string  `json:"path"`
-	ChunkID            string  `json:"chunk_id"`
-	Ordinal            int     `json:"ordinal"`
-	StartLine          int     `json:"start_line"`
-	EndLine            int     `json:"end_line"`
-	BodyHash           string  `json:"body_hash"`
-	IndexedFileHash    string  `json:"indexed_file_hash"`
-	IndexedContentHash string  `json:"indexed_content_hash"`
-	Score              float64 `json:"score"`
-	RetrievalMode      string  `json:"retrieval_mode"`
+	KnowledgeID   string            `json:"knowledge_id"`
+	Title         string            `json:"title"`
+	Type          string            `json:"type"`
+	Path          string            `json:"path"`
+	ChunkID       string            `json:"chunk_id"`
+	Ordinal       int               `json:"ordinal"`
+	HeadingPath   string            `json:"heading_path,omitempty"`
+	Body          string            `json:"body"`
+	StartLine     int               `json:"start_line"`
+	EndLine       int               `json:"end_line"`
+	Score         float64           `json:"score"`
+	RetrievalMode string            `json:"retrieval_mode"`
+	Metadata      document.Metadata `json:"metadata"`
 }
 
 type SearchResult struct {
@@ -90,35 +85,58 @@ type SearchOptions struct {
 	Now             time.Time
 }
 
-var (
-	ErrStale         = errors.New("search index is stale")
-	ErrNoSearchTerms = errors.New("query contains no searchable terms")
-)
+// Entry is one catalog row returned by List.
+type Entry struct {
+	KnowledgeID string         `json:"knowledge_id"`
+	Title       string         `json:"title"`
+	Type        string         `json:"type"`
+	Path        string         `json:"path"`
+	UpdatedAt   string         `json:"updated_at,omitempty"`
+	Aliases     []string       `json:"aliases,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
+	Properties  map[string]any `json:"properties,omitempty"`
+}
+
+var ErrNoSearchTerms = errors.New("query contains no searchable terms")
 
 type chunk struct {
 	ID          string
 	Ordinal     int
 	HeadingPath string
 	Body        string
-	Hash        string
 	StartLine   int
 	EndLine     int
 }
 
-type scannedDocument struct {
-	layer    string
-	rel      string
-	doc      *document.Document
-	fileHash string
-	size     int64
-	mtimeNS  int64
+type fileState struct {
+	id      string
+	size    int64
+	mtimeNS int64
+}
+
+type parsedFile struct {
+	rel   string
+	state fileState
+	doc   *document.Document
+}
+
+type syncPlan struct {
+	result  *UpdateResult
+	deletes []string
+	inserts []parsedFile
 }
 
 func DBPath(cfg *config.Instance) string {
 	return filepath.Join(cfg.RuntimeDir(), "index.sqlite")
 }
 
-func Rebuild(cfg *config.Instance) (*RebuildResult, error) {
+// RelPath returns the index location relative to the wiki root.
+func RelPath(cfg *config.Instance) string {
+	return filepath.ToSlash(filepath.Join(cfg.Paths.Runtime, "index.sqlite"))
+}
+
+// Rebuild builds a complete index in a temporary database and swaps it in.
+func Rebuild(cfg *config.Instance) (*UpdateResult, error) {
 	lock, err := vault.AcquireWrite(cfg, 5*time.Second)
 	if err != nil {
 		return nil, err
@@ -127,10 +145,131 @@ func Rebuild(cfg *config.Instance) (*RebuildResult, error) {
 	return rebuildLocked(cfg)
 }
 
-func rebuildLocked(cfg *config.Instance) (*RebuildResult, error) {
+// Update synchronizes the index with Knowledge files. A missing index or a
+// changed tokenizer, planner, chunking, or content pack triggers a rebuild.
+func Update(cfg *config.Instance, dryRun bool) (*UpdateResult, error) {
+	if !dryRun {
+		lock, err := vault.AcquireWrite(cfg, 5*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		defer lock.Close()
+	}
+	return updateLocked(cfg, dryRun)
+}
+
+// Refresh brings the index up to date before a read. When another writer
+// holds the lock, an existing index is used as-is and a warning is returned.
+func Refresh(cfg *config.Instance) (*UpdateResult, []string, error) {
+	lock, err := vault.AcquireWrite(cfg, 2*time.Second)
+	if errors.Is(err, vault.ErrLocked) {
+		if _, statErr := os.Stat(DBPath(cfg)); statErr != nil {
+			return nil, nil, err
+		}
+		return nil, []string{"index was not refreshed because another writer holds the wiki lock; results may be stale"}, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lock.Close()
+	result, err := updateLocked(cfg, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return result, result.Warnings, nil
+}
+
+func updateLocked(cfg *config.Instance, dryRun bool) (*UpdateResult, error) {
 	if err := vault.EnsureSafeManagedPaths(cfg); err != nil {
 		return nil, err
 	}
+	policy, err := governance.Load(cfg)
+	if err != nil {
+		return nil, err
+	}
+	path := DBPath(cfg)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return fullOrPreview(cfg, policy, dryRun)
+	} else if err != nil {
+		return nil, err
+	}
+	var db *sql.DB
+	if dryRun {
+		db, err = openDBReadOnly(path)
+	} else {
+		db, err = openDB(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	expected, err := expectedMeta(cfg, policy)
+	if err != nil {
+		return nil, err
+	}
+	existing, metaErr := readIndexed(db, expected)
+	if metaErr != nil {
+		db.Close()
+		return fullOrPreview(cfg, policy, dryRun)
+	}
+	plan, err := planSync(cfg, existing)
+	if err != nil {
+		return nil, err
+	}
+	plan.result.Mode = "incremental"
+	plan.result.DryRun = dryRun
+	if dryRun {
+		return plan.result, nil
+	}
+	if len(plan.deletes) == 0 && len(plan.inserts) == 0 {
+		if err := db.QueryRow(`SELECT count(*) FROM chunks`).Scan(&plan.result.Chunks); err != nil {
+			return nil, err
+		}
+		return plan.result, nil
+	}
+	if _, err := db.Exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;"); err != nil {
+		return nil, err
+	}
+	if err := applySync(db, cfg, policy, plan, map[string]string{"built_at": plan.result.UpdatedAt}); err != nil {
+		return nil, err
+	}
+	return plan.result, nil
+}
+
+func fullOrPreview(cfg *config.Instance, policy *governance.Policy, dryRun bool) (*UpdateResult, error) {
+	if !dryRun {
+		return rebuildWithPolicy(cfg, policy)
+	}
+	plan, err := planSync(cfg, map[string]fileState{})
+	if err != nil {
+		return nil, err
+	}
+	plan.result.Mode, plan.result.DryRun, plan.result.FullRebuild = "full", true, true
+	return plan.result, nil
+}
+
+func rebuildLocked(cfg *config.Instance) (*UpdateResult, error) {
+	if err := vault.EnsureSafeManagedPaths(cfg); err != nil {
+		return nil, err
+	}
+	policy, err := governance.Load(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return rebuildWithPolicy(cfg, policy)
+}
+
+func rebuildWithPolicy(cfg *config.Instance, policy *governance.Policy) (*UpdateResult, error) {
+	plan, err := planSync(cfg, map[string]fileState{})
+	if err != nil {
+		return nil, err
+	}
+	plan.result.Mode, plan.result.FullRebuild = "full", true
+	meta, err := expectedMeta(cfg, policy)
+	if err != nil {
+		return nil, err
+	}
+	meta["built_at"] = plan.result.UpdatedAt
 	if err := os.MkdirAll(cfg.RuntimeDir(), 0o700); err != nil {
 		return nil, err
 	}
@@ -147,476 +286,278 @@ func rebuildLocked(cfg *config.Instance) (*RebuildResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			db.Close()
-		}
-	}()
-	if _, err := db.Exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"); err != nil {
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;"); err != nil {
 		return nil, err
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		return nil, fmt.Errorf("create index schema: %w", err)
 	}
-	tx, err := db.Begin()
-	if err != nil {
+	if err := applySync(db, cfg, policy, plan, meta); err != nil {
 		return nil, err
 	}
-	rollback := true
-	defer func() {
-		if rollback {
-			tx.Rollback()
-		}
-	}()
+	if err := db.Close(); err != nil {
+		return nil, err
+	}
+	if err := swapFile(tmpPath, DBPath(cfg)); err != nil {
+		return nil, err
+	}
+	return plan.result, nil
+}
 
-	result := &RebuildResult{
-		Path:      filepath.ToSlash(filepath.Join(cfg.Paths.Runtime, "index.sqlite")),
-		Documents: map[string]int{"knowledge": 0},
-		RebuiltAt: time.Now().Format(time.RFC3339),
-	}
-	if _, err := os.Stat(cfg.KnowledgeDir()); err != nil {
-		return nil, err
-	}
-	docs, problems := document.ScanMarkdown(cfg.KnowledgeDir())
-	if len(problems) > 0 {
-		return nil, fmt.Errorf("scan knowledge: %w", problems[0])
-	}
-	seenIDs := map[string]bool{}
-	for _, doc := range docs {
-		if err := doc.ValidateStoredAttachments(); err != nil {
-			return nil, fmt.Errorf("validate %s: %w", doc.Path, err)
-		}
-		if seenIDs[doc.Metadata.ID] {
-			return nil, fmt.Errorf("duplicate knowledge id %s", doc.Metadata.ID)
-		}
-		seenIDs[doc.Metadata.ID] = true
-		if err := governance.ValidateStored(cfg, doc, time.Now()); err != nil {
-			return nil, fmt.Errorf("validate governance %s: %w", doc.Path, err)
-		}
-		rel, err := filepath.Rel(cfg.Root, doc.Path)
-		if err != nil {
-			return nil, err
-		}
-		rel = filepath.ToSlash(rel)
-		if rel != document.KnowledgePath(cfg.Paths.Knowledge, doc.Metadata) {
-			return nil, fmt.Errorf("knowledge %s path is not canonical: %s", doc.Metadata.ID, rel)
-		}
-		metadataJSON, err := json.Marshal(doc.Metadata)
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Stat(doc.Path)
-		if err != nil {
-			return nil, err
-		}
-		retrieval, err := governance.RetrievalConstraintsForStored(cfg, doc.Metadata)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`INSERT INTO documents(id,layer,path,type,title,status,content_hash,updated_at,metadata_json,retrieval_active,retrieval_from_unix,retrieval_until_unix)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, doc.Metadata.ID, "knowledge", rel, doc.Metadata.Type, doc.Metadata.Title,
-			doc.Metadata.Status, doc.Metadata.ContentHash, effectiveUpdatedAt(doc.Metadata), string(metadataJSON), retrieval.Active,
-			nullableInt64(retrieval.NotBeforeUnix), nullableInt64(retrieval.NotAfterUnix)); err != nil {
-			return nil, fmt.Errorf("insert document %s: %w", doc.Metadata.ID, err)
-		}
-		fileBytes, err := os.ReadFile(doc.Path)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`INSERT INTO files(path,layer,size,mtime_ns,file_hash,document_id,indexed_at)
-				VALUES(?,?,?,?,?,?,?)`, rel, "knowledge", info.Size(), info.ModTime().UnixNano(), document.HashBytes(fileBytes),
-			doc.Metadata.ID, result.RebuiltAt); err != nil {
-			return nil, err
-		}
-		result.Documents["knowledge"]++
-		chunks := makeChunks(doc.Metadata.ID, doc.Body, cfg.Index.ChunkMaxChars, cfg.Index.ChunkOverlapChars)
-		for _, c := range chunks {
-			if _, err := tx.Exec(`INSERT INTO chunks(id,document_id,ordinal,heading_path,body,body_hash,start_line,end_line)
-						VALUES(?,?,?,?,?,?,?,?)`, c.ID, doc.Metadata.ID, c.Ordinal, c.HeadingPath, c.Body, c.Hash, c.StartLine, c.EndLine); err != nil {
-				return nil, err
-			}
-			if _, err := tx.Exec(`INSERT INTO chunks_fts(document_id,chunk_id,title,headings,properties,body)
-						VALUES(?,?,?,?,?,?)`, doc.Metadata.ID, c.ID, doc.Metadata.Title, c.HeadingPath,
-				propertySearchText(doc.Metadata), c.Body); err != nil {
-				return nil, err
-			}
-			result.Chunks++
-		}
-	}
-	policy, err := governance.Load(cfg)
-	if err != nil {
-		return nil, err
-	}
+func expectedMeta(cfg *config.Instance, policy *governance.Policy) (map[string]string, error) {
 	policyHash, err := policy.Hash()
 	if err != nil {
 		return nil, err
 	}
-	meta := map[string]string{
+	return map[string]string{
 		"schema_version":        fmt.Sprintf("%d", SchemaVersion),
-		"built_at":              result.RebuiltAt,
 		"wiki_id":               cfg.InstanceID,
 		"tokenizer":             sqlite3simple.TokenizerName,
 		"tokenizer_version":     sqlite3simple.TokenizerVersion,
 		"tokenizer_commit":      sqlite3simple.TokenizerCommit,
 		"query_planner_version": QueryPlannerVersion,
-		"content_pack_name":     cfg.Template.Name,
-		"content_pack_version":  cfg.Template.Version,
-		"governance_version":    policy.GovernanceVersion,
+		"chunking":              fmt.Sprintf("%d/%d", cfg.Index.ChunkMaxChars, cfg.Index.ChunkOverlapChars),
 		"content_pack_hash":     policyHash,
-	}
-	for key, value := range meta {
-		if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES(?,?)`, key, value); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	rollback = false
-	if err := db.Close(); err != nil {
-		return nil, err
-	}
-	ok = true
-	if err := swapFile(tmpPath, DBPath(cfg)); err != nil {
-		return nil, err
-	}
-	return result, nil
+	}, nil
 }
 
-func GetStatus(cfg *config.Instance) (*Status, error) {
-	path := DBPath(cfg)
-	status := &Status{Path: filepath.ToSlash(filepath.Join(cfg.Paths.Runtime, "index.sqlite"))}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return status, nil
-	} else if err != nil {
-		return nil, err
+// readIndexed returns indexed file states, or an error when the stored
+// metadata no longer matches and the index must be rebuilt.
+func readIndexed(db *sql.DB, expected map[string]string) (map[string]fileState, error) {
+	for key, value := range expected {
+		var actual string
+		if err := db.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(&actual); err != nil {
+			return nil, fmt.Errorf("index metadata %s is missing: %w", key, err)
+		}
+		if actual != value {
+			return nil, fmt.Errorf("index metadata %s changed", key)
+		}
 	}
-	status.Exists = true
-	db, err := openDBReadOnly(path)
+	rows, err := db.Query(`SELECT path,id,size,mtime_ns FROM documents`)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	var versionText string
-	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&versionText); err != nil {
-		return nil, err
-	}
-	fmt.Sscanf(versionText, "%d", &status.SchemaVersion)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='built_at'`).Scan(&status.BuiltAt)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='tokenizer'`).Scan(&status.Tokenizer)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='tokenizer_version'`).Scan(&status.TokenizerVersion)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='tokenizer_commit'`).Scan(&status.TokenizerCommit)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='query_planner_version'`).Scan(&status.QueryPlannerVersion)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='content_pack_name'`).Scan(&status.ContentPackName)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='content_pack_version'`).Scan(&status.ContentPackVersion)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='governance_version'`).Scan(&status.GovernanceVersion)
-	_ = db.QueryRow(`SELECT value FROM meta WHERE key='content_pack_hash'`).Scan(&status.ContentPackHash)
-	status.Documents = map[string]int{}
-	rows, err := db.Query(`SELECT layer, count(*) FROM documents GROUP BY layer ORDER BY layer`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var layer string
-		var count int
-		if err := rows.Scan(&layer, &count); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		status.Documents[layer] = count
-	}
-	rows.Close()
-	if err := db.QueryRow(`SELECT count(*) FROM chunks`).Scan(&status.Chunks); err != nil {
-		return nil, err
-	}
-	return status, nil
-}
-
-func Update(cfg *config.Instance, dryRun bool) (*UpdateResult, error) {
-	var lock *vault.Lock
-	var err error
-	if !dryRun {
-		lock, err = vault.AcquireWrite(cfg, 5*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		defer lock.Close()
-	}
-	updatedAt := time.Now().Format(time.RFC3339)
-	path := DBPath(cfg)
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		if dryRun {
-			scanned, scanErr := scanValidated(cfg)
-			if scanErr != nil {
-				return nil, scanErr
-			}
-			return &UpdateResult{Mode: "full", DryRun: true, Added: len(scanned), Documents: len(scanned), UpdatedAt: updatedAt, FullRebuild: true}, nil
-		}
-		result, err := rebuildLocked(cfg)
-		if err != nil {
-			return nil, err
-		}
-		return &UpdateResult{Mode: "full", Added: totalDocuments(result.Documents), Documents: totalDocuments(result.Documents), Chunks: result.Chunks, UpdatedAt: result.RebuiltAt, FullRebuild: true}, nil
-	} else if err != nil {
-		return nil, err
-	}
-	scanned, err := scanValidated(cfg)
-	if err != nil {
-		return nil, err
-	}
-	var db *sql.DB
-	if dryRun {
-		db, err = openDBReadOnly(path)
-	} else {
-		db, err = openDB(path)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	if !dryRun {
-		if _, err := db.Exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"); err != nil {
-			return nil, err
-		}
-	}
-	if err := validateIndexMetadata(db, cfg); err != nil {
-		if dryRun {
-			return &UpdateResult{Mode: "full", DryRun: true, Added: len(scanned), Documents: len(scanned), UpdatedAt: updatedAt, FullRebuild: true}, nil
-		}
-		db.Close()
-		result, rebuildErr := rebuildLocked(cfg)
-		if rebuildErr != nil {
-			return nil, rebuildErr
-		}
-		return &UpdateResult{Mode: "full", Added: totalDocuments(result.Documents), Documents: totalDocuments(result.Documents), Chunks: result.Chunks, UpdatedAt: result.RebuiltAt, FullRebuild: true}, nil
-	}
-	type currentFile struct {
-		fileHash string
-		docID    string
-		layer    string
-	}
-	current := map[string]currentFile{}
-	rows, err := db.Query(`SELECT path,file_hash,document_id,layer FROM files`)
-	if err != nil {
-		if dryRun {
-			return &UpdateResult{Mode: "full", DryRun: true, Added: len(scanned), Documents: len(scanned), UpdatedAt: updatedAt, FullRebuild: true}, nil
-		}
-		db.Close()
-		result, rebuildErr := rebuildLocked(cfg)
-		if rebuildErr != nil {
-			return nil, rebuildErr
-		}
-		return &UpdateResult{Mode: "full", Added: totalDocuments(result.Documents), Documents: totalDocuments(result.Documents), Chunks: result.Chunks, UpdatedAt: result.RebuiltAt, FullRebuild: true}, nil
-	}
+	defer rows.Close()
+	out := map[string]fileState{}
 	for rows.Next() {
 		var rel string
-		var item currentFile
-		if err := rows.Scan(&rel, &item.fileHash, &item.docID, &item.layer); err != nil {
-			rows.Close()
+		var state fileState
+		if err := rows.Scan(&rel, &state.id, &state.size, &state.mtimeNS); err != nil {
 			return nil, err
 		}
-		current[rel] = item
+		out[rel] = state
 	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-
-	result := &UpdateResult{Mode: "incremental", DryRun: dryRun, Documents: len(scanned), UpdatedAt: updatedAt}
-	var changed []*scannedDocument
-	seen := map[string]bool{}
-	for _, item := range scanned {
-		seen[item.rel] = true
-		old, exists := current[item.rel]
-		if !exists {
-			result.Added++
-			changed = append(changed, item)
-		} else if old.fileHash != item.fileHash || old.docID != item.doc.Metadata.ID || old.layer != item.layer {
-			result.Changed++
-			changed = append(changed, item)
-		} else {
-			result.Unchanged++
-		}
-	}
-	var deleted []string
-	for rel := range current {
-		if !seen[rel] {
-			deleted = append(deleted, rel)
-			result.Deleted++
-		}
-	}
-	sort.Strings(deleted)
-	if dryRun {
-		return result, nil
-	}
-	if len(changed) == 0 && len(deleted) == 0 {
-		if err := db.QueryRow(`SELECT count(*) FROM chunks`).Scan(&result.Chunks); err != nil {
-			return nil, err
-		}
-		return result, nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	rollback := true
-	defer func() {
-		if rollback {
-			_ = tx.Rollback()
-		}
-	}()
-	for _, rel := range deleted {
-		if err := deleteIndexedPath(tx, rel); err != nil {
-			return nil, err
-		}
-	}
-	for _, item := range changed {
-		if _, exists := current[item.rel]; exists {
-			if err := deleteIndexedPath(tx, item.rel); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, item := range changed {
-		if err := insertScanned(tx, item, cfg, updatedAt); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('built_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, updatedAt); err != nil {
-		return nil, err
-	}
-	if err := tx.QueryRow(`SELECT count(*) FROM chunks`).Scan(&result.Chunks); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	rollback = false
-	return result, nil
+	return out, rows.Err()
 }
 
-func scanValidated(cfg *config.Instance) ([]*scannedDocument, error) {
-	var scanned []*scannedDocument
+// planSync compares Knowledge files with indexed states by size and mtime and
+// parses only new or changed files. Unreadable files and later duplicates of
+// an ID are skipped with a warning.
+func planSync(cfg *config.Instance, existing map[string]fileState) (*syncPlan, error) {
 	if _, err := os.Stat(cfg.KnowledgeDir()); err != nil {
 		return nil, err
 	}
-	docs, problems := document.ScanMarkdown(cfg.KnowledgeDir())
-	if len(problems) > 0 {
-		return nil, problems[0]
+	result := &UpdateResult{UpdatedAt: time.Now().Format(time.RFC3339), Warnings: []string{}}
+	files, warnings := listKnowledgeFiles(cfg)
+	result.Warnings = append(result.Warnings, warnings...)
+	plan := &syncPlan{result: result}
+	kept := map[string]string{}
+	seen := map[string]bool{}
+	for _, file := range files {
+		seen[file.rel] = true
+		old, indexed := existing[file.rel]
+		if indexed && old.size == file.state.size && old.mtimeNS == file.state.mtimeNS {
+			if prior, dup := kept[old.id]; dup {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("skipped %s: duplicate knowledge id %s also used by %s", file.rel, old.id, prior))
+				plan.deletes = append(plan.deletes, file.rel)
+				result.Skipped++
+				continue
+			}
+			kept[old.id] = file.rel
+			result.Unchanged++
+			continue
+		}
+		if indexed {
+			plan.deletes = append(plan.deletes, file.rel)
+		}
+		doc, err := document.Read(filepath.Join(cfg.Root, filepath.FromSlash(file.rel)))
+		if err == nil {
+			err = doc.Validate("knowledge")
+		}
+		if err == nil {
+			if prior, dup := kept[doc.Metadata.ID]; dup {
+				err = fmt.Errorf("duplicate knowledge id %s also used by %s", doc.Metadata.ID, prior)
+			}
+		}
+		if err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("skipped %s: %v", file.rel, err))
+			result.Skipped++
+			continue
+		}
+		kept[doc.Metadata.ID] = file.rel
+		file.state.id = doc.Metadata.ID
+		plan.inserts = append(plan.inserts, parsedFile{rel: file.rel, state: file.state, doc: doc})
+		if indexed {
+			result.Changed++
+		} else {
+			result.Added++
+		}
 	}
-	seenIDs := map[string]bool{}
-	for _, doc := range docs {
-		if err := doc.ValidateStoredAttachments(); err != nil {
-			return nil, fmt.Errorf("validate %s: %w", doc.Path, err)
+	for rel := range existing {
+		if !seen[rel] {
+			plan.deletes = append(plan.deletes, rel)
+			result.Deleted++
 		}
-		if seenIDs[doc.Metadata.ID] {
-			return nil, fmt.Errorf("duplicate knowledge id %s", doc.Metadata.ID)
-		}
-		seenIDs[doc.Metadata.ID] = true
-		if err := governance.ValidateStored(cfg, doc, time.Now()); err != nil {
-			return nil, fmt.Errorf("validate governance %s: %w", doc.Path, err)
-		}
-		rel, err := filepath.Rel(cfg.Root, doc.Path)
-		if err != nil {
-			return nil, err
-		}
-		rel = filepath.ToSlash(rel)
-		if rel != document.KnowledgePath(cfg.Paths.Knowledge, doc.Metadata) {
-			return nil, fmt.Errorf("knowledge %s path is not canonical: %s", doc.Metadata.ID, rel)
-		}
-		b, err := os.ReadFile(doc.Path)
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Stat(doc.Path)
-		if err != nil {
-			return nil, err
-		}
-		scanned = append(scanned, &scannedDocument{layer: "knowledge", rel: rel, doc: doc, fileHash: document.HashBytes(b), size: info.Size(), mtimeNS: info.ModTime().UnixNano()})
 	}
-	sort.Slice(scanned, func(i, j int) bool {
-		if layerOrder(scanned[i].layer) != layerOrder(scanned[j].layer) {
-			return layerOrder(scanned[i].layer) < layerOrder(scanned[j].layer)
-		}
-		return scanned[i].rel < scanned[j].rel
-	})
-	return scanned, nil
+	sort.Strings(plan.deletes)
+	result.Documents = result.Unchanged + result.Added + result.Changed
+	result.Warnings = governance.SortedWarnings(result.Warnings)
+	return plan, nil
 }
 
-func deleteIndexedPath(tx *sql.Tx, rel string) error {
-	var docID string
-	err := tx.QueryRow(`SELECT document_id FROM files WHERE path=?`, rel).Scan(&docID)
+func listKnowledgeFiles(cfg *config.Instance) ([]parsedFile, []string) {
+	var files []parsedFile
+	var warnings []string
+	_ = filepath.WalkDir(cfg.KnowledgeDir(), func(path string, entry os.DirEntry, walkErr error) error {
+		rel, _ := filepath.Rel(cfg.Root, path)
+		rel = filepath.ToSlash(rel)
+		if walkErr != nil {
+			warnings = append(warnings, fmt.Sprintf("skipped %s: %v", rel, walkErr))
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			warnings = append(warnings, fmt.Sprintf("skipped %s: symbolic links are not indexed", rel))
+			return nil
+		}
+		if entry.IsDir() && strings.HasSuffix(entry.Name(), ".assets") {
+			return filepath.SkipDir
+		}
+		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".md" {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("skipped %s: %v", rel, err))
+			return nil
+		}
+		files = append(files, parsedFile{rel: rel, state: fileState{size: info.Size(), mtimeNS: info.ModTime().UnixNano()}})
+		return nil
+	})
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+	return files, warnings
+}
+
+func applySync(db *sql.DB, cfg *config.Instance, policy *governance.Policy, plan *syncPlan, meta map[string]string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, rel := range plan.deletes {
+		if err := deletePath(tx, rel); err != nil {
+			return err
+		}
+	}
+	for _, item := range plan.inserts {
+		if err := insertDocument(tx, cfg, policy, item); err != nil {
+			return fmt.Errorf("index %s: %w", item.rel, err)
+		}
+	}
+	for key, value := range meta {
+		if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
+			return err
+		}
+	}
+	if err := tx.QueryRow(`SELECT count(*) FROM chunks`).Scan(&plan.result.Chunks); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func deletePath(tx *sql.Tx, rel string) error {
+	var id string
+	err := tx.QueryRow(`SELECT id FROM documents WHERE path=?`, rel).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM chunks_fts WHERE document_id=?`, docID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM chunks WHERE document_id=?`, docID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM files WHERE path=?`, rel); err != nil {
-		return err
-	}
-	_, err = tx.Exec(`DELETE FROM documents WHERE id=?`, docID)
-	return err
-}
-
-func insertScanned(tx *sql.Tx, item *scannedDocument, cfg *config.Instance, indexedAt string) error {
-	metaJSON, err := json.Marshal(item.doc.Metadata)
-	if err != nil {
-		return err
-	}
-	retrieval, err := governance.RetrievalConstraintsForStored(cfg, item.doc.Metadata)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO documents(id,layer,path,type,title,status,content_hash,updated_at,metadata_json,retrieval_active,retrieval_from_unix,retrieval_until_unix)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, item.doc.Metadata.ID, item.layer, item.rel, item.doc.Metadata.Type,
-		item.doc.Metadata.Title, item.doc.Metadata.Status, item.doc.Metadata.ContentHash,
-		effectiveUpdatedAt(item.doc.Metadata), string(metaJSON), retrieval.Active,
-		nullableInt64(retrieval.NotBeforeUnix), nullableInt64(retrieval.NotAfterUnix)); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO files(path,layer,size,mtime_ns,file_hash,document_id,indexed_at)
-		VALUES(?,?,?,?,?,?,?)`, item.rel, item.layer, item.size, item.mtimeNS, item.fileHash, item.doc.Metadata.ID, indexedAt); err != nil {
-		return err
-	}
-	if item.layer != "knowledge" {
-		return nil
-	}
-	for _, c := range makeChunks(item.doc.Metadata.ID, item.doc.Body, cfg.Index.ChunkMaxChars, cfg.Index.ChunkOverlapChars) {
-		if _, err := tx.Exec(`INSERT INTO chunks(id,document_id,ordinal,heading_path,body,body_hash,start_line,end_line)
-			VALUES(?,?,?,?,?,?,?,?)`, c.ID, item.doc.Metadata.ID, c.Ordinal, c.HeadingPath, c.Body, c.Hash, c.StartLine, c.EndLine); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO chunks_fts(document_id,chunk_id,title,headings,properties,body)
-			VALUES(?,?,?,?,?,?)`, item.doc.Metadata.ID, c.ID, item.doc.Metadata.Title, c.HeadingPath,
-			propertySearchText(item.doc.Metadata), c.Body); err != nil {
+	for _, statement := range []string{
+		`DELETE FROM chunks_fts WHERE document_id=?`,
+		`DELETE FROM chunks WHERE document_id=?`,
+		`DELETE FROM documents WHERE id=?`,
+	} {
+		if _, err := tx.Exec(statement, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func layerOrder(layer string) int {
-	switch layer {
-	case "knowledge":
-		return 0
-	default:
-		return 1
+func insertDocument(tx *sql.Tx, cfg *config.Instance, policy *governance.Policy, item parsedFile) error {
+	meta := item.doc.Metadata
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return err
 	}
+	retrieval := policy.RetrievalConstraints(meta)
+	if _, err := tx.Exec(`INSERT INTO documents(id,path,type,title,updated_at,metadata_json,size,mtime_ns,retrieval_active,retrieval_from_unix,retrieval_until_unix)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, meta.ID, item.rel, meta.Type, meta.Title, meta.UpdatedAt, string(metaJSON),
+		item.state.size, item.state.mtimeNS, retrieval.Active, nullableInt64(retrieval.NotBeforeUnix), nullableInt64(retrieval.NotAfterUnix)); err != nil {
+		return err
+	}
+	properties := propertySearchText(meta)
+	for _, c := range makeChunks(meta.ID, item.doc.Body, cfg.Index.ChunkMaxChars, cfg.Index.ChunkOverlapChars) {
+		if _, err := tx.Exec(`INSERT INTO chunks(id,document_id,ordinal,heading_path,body,start_line,end_line) VALUES(?,?,?,?,?,?,?)`,
+			c.ID, meta.ID, c.Ordinal, c.HeadingPath, c.Body, c.StartLine, c.EndLine); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO chunks_fts(document_id,chunk_id,title,headings,properties,body) VALUES(?,?,?,?,?,?)`,
+			meta.ID, c.ID, meta.Title, c.HeadingPath, properties, c.Body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func totalDocuments(items map[string]int) int {
-	total := 0
-	for _, count := range items {
-		total += count
+func GetStatus(cfg *config.Instance) (*Status, error) {
+	status := &Status{Path: RelPath(cfg)}
+	if _, err := os.Stat(DBPath(cfg)); errors.Is(err, os.ErrNotExist) {
+		return status, nil
+	} else if err != nil {
+		return nil, err
 	}
-	return total
+	status.Exists = true
+	db, err := openDBReadOnly(DBPath(cfg))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	values := map[string]*string{
+		"built_at": &status.BuiltAt, "tokenizer": &status.Tokenizer, "tokenizer_version": &status.TokenizerVersion,
+		"tokenizer_commit": &status.TokenizerCommit, "query_planner_version": &status.QueryPlannerVersion,
+		"content_pack_hash": &status.ContentPackHash,
+	}
+	var versionText string
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&versionText); err != nil {
+		return nil, err
+	}
+	fmt.Sscanf(versionText, "%d", &status.SchemaVersion)
+	for key, target := range values {
+		_ = db.QueryRow(`SELECT value FROM meta WHERE key=?`, key).Scan(target)
+	}
+	if status.SchemaVersion != SchemaVersion {
+		return status, nil
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM documents`).Scan(&status.Documents); err != nil {
+		return nil, err
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM chunks`).Scan(&status.Chunks); err != nil {
+		return nil, err
+	}
+	return status, nil
 }
 
 func openDB(path string) (*sql.DB, error) {
@@ -632,42 +573,6 @@ func openDBReadOnly(path string) (*sql.DB, error) {
 	}
 	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}).String()
 	return sql.Open(sqlite3simple.DriverName, dsn)
-}
-
-func validateIndexMetadata(db *sql.DB, cfg *config.Instance) error {
-	policy, err := governance.Load(cfg)
-	if err != nil {
-		return err
-	}
-	policyHash, err := policy.Hash()
-	if err != nil {
-		return err
-	}
-	required := []struct {
-		key   string
-		value string
-	}{
-		{"schema_version", fmt.Sprintf("%d", SchemaVersion)},
-		{"wiki_id", cfg.InstanceID},
-		{"tokenizer", sqlite3simple.TokenizerName},
-		{"tokenizer_version", sqlite3simple.TokenizerVersion},
-		{"tokenizer_commit", sqlite3simple.TokenizerCommit},
-		{"query_planner_version", QueryPlannerVersion},
-		{"content_pack_name", cfg.Template.Name},
-		{"content_pack_version", cfg.Template.Version},
-		{"governance_version", policy.GovernanceVersion},
-		{"content_pack_hash", policyHash},
-	}
-	for _, item := range required {
-		var actual string
-		if err := db.QueryRow(`SELECT value FROM meta WHERE key=?`, item.key).Scan(&actual); err != nil {
-			return fmt.Errorf("index metadata %s is missing: %w", item.key, err)
-		}
-		if actual != item.value {
-			return fmt.Errorf("index metadata %s is %q, expected %q", item.key, actual, item.value)
-		}
-	}
-	return nil
 }
 
 func ProbeTokenizer(cfg *config.Instance) error {
@@ -705,19 +610,9 @@ func ProbeTokenizer(cfg *config.Instance) error {
 	return nil
 }
 
-func SearchCandidates(cfg *config.Instance, question string, limit int) ([]Candidate, error) {
-	result, err := Search(cfg, question, limit)
-	if err != nil {
-		return nil, err
-	}
-	return result.Candidates, nil
-}
-
-func Search(cfg *config.Instance, question string, limit int) (*SearchResult, error) {
-	return SearchWithOptions(cfg, question, SearchOptions{Limit: limit})
-}
-
-func SearchWithOptions(cfg *config.Instance, question string, opts SearchOptions) (*SearchResult, error) {
+// Search runs the strict pass and, when results are insufficient, the relaxed
+// pass. Callers refresh the index first.
+func Search(cfg *config.Instance, question string, opts SearchOptions) (*SearchResult, error) {
 	normalized := normalizeQuery(question)
 	if normalized == "" {
 		return nil, ErrNoSearchTerms
@@ -725,30 +620,18 @@ func SearchWithOptions(cfg *config.Instance, question string, opts SearchOptions
 	if opts.Limit <= 0 {
 		opts.Limit = 8
 	}
-	path := DBPath(cfg)
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
+	if opts.Now.IsZero() {
+		opts.Now = time.Now()
 	}
-	db, err := openDBReadOnly(path)
+	db, err := openExisting(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	if err := validateIndexMetadata(db, cfg); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStale, err)
-	}
-	if err := validateKnowledgeSnapshot(db, cfg); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStale, err)
-	}
-
-	result := &SearchResult{NormalizedQuery: normalized, RetrievalModes: []string{"strict"}}
+	result := &SearchResult{NormalizedQuery: normalized, RetrievalModes: []string{"strict"}, Candidates: []Candidate{}}
 	fetchLimit := opts.Limit * 4
-	filterInactive := !opts.IncludeInactive
-	if opts.Now.IsZero() {
-		opts.Now = time.Now()
-	}
-	nowUnix := opts.Now.Unix()
-	strict, err := searchLevel(db, normalized, fetchLimit, true, "strict", filterInactive, nowUnix)
+	filter := !opts.IncludeInactive
+	strict, err := searchLevel(db, normalized, fetchLimit, true, "strict", filter, opts.Now.Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +639,7 @@ func SearchWithOptions(cfg *config.Instance, question string, opts SearchOptions
 	if len(result.Candidates) < opts.Limit {
 		if relaxed := relaxedQuery(normalized); relaxed != "" {
 			result.RetrievalModes = append(result.RetrievalModes, "relaxed")
-			items, err := searchLevel(db, relaxed, fetchLimit, false, "relaxed", filterInactive, nowUnix)
+			items, err := searchLevel(db, relaxed, fetchLimit, false, "relaxed", filter, opts.Now.Unix())
 			if err != nil {
 				return nil, err
 			}
@@ -766,98 +649,53 @@ func SearchWithOptions(cfg *config.Instance, question string, opts SearchOptions
 	return result, nil
 }
 
-func validateKnowledgeSnapshot(db *sql.DB, cfg *config.Instance) error {
-	indexed := map[string]string{}
-	rows, err := db.Query(`SELECT path,file_hash FROM files WHERE layer='knowledge' ORDER BY path`)
-	if err != nil {
-		return fmt.Errorf("read indexed knowledge files: %w", err)
+// List returns the catalog of indexed knowledge ordered by type and title.
+func List(cfg *config.Instance, includeInactive bool, now time.Time) ([]Entry, error) {
+	if now.IsZero() {
+		now = time.Now()
 	}
+	db, err := openExisting(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	query := `SELECT id,path,type,title,updated_at,metadata_json FROM documents d`
+	args := []any{}
+	if !includeInactive {
+		query += ` WHERE ` + activeFilter
+		args = append(args, now.Unix(), now.Unix())
+	}
+	rows, err := db.Query(query+` ORDER BY type,title,id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	entries := []Entry{}
 	for rows.Next() {
-		var path, fileHash string
-		if err := rows.Scan(&path, &fileHash); err != nil {
-			rows.Close()
-			return fmt.Errorf("read indexed knowledge file: %w", err)
+		var entry Entry
+		var updatedAt sql.NullString
+		var metaJSON string
+		if err := rows.Scan(&entry.KnowledgeID, &entry.Path, &entry.Type, &entry.Title, &updatedAt, &metaJSON); err != nil {
+			return nil, err
 		}
-		indexed[path] = fileHash
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close indexed knowledge files: %w", err)
-	}
-
-	actual, err := scanKnowledgeFileHashes(cfg)
-	if err != nil {
-		return err
-	}
-	paths := make([]string, 0, len(actual))
-	for path := range actual {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	for _, path := range paths {
-		expected, exists := indexed[path]
-		if !exists {
-			return fmt.Errorf("knowledge file %s is not indexed", path)
+		var meta document.Metadata
+		if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+			return nil, err
 		}
-		if expected != actual[path] {
-			return fmt.Errorf("knowledge file %s hash changed", path)
-		}
-		delete(indexed, path)
+		entry.UpdatedAt, entry.Aliases, entry.Tags, entry.Properties = updatedAt.String, meta.Aliases, meta.Tags, meta.Extra
+		entries = append(entries, entry)
 	}
-	if len(indexed) > 0 {
-		missing := make([]string, 0, len(indexed))
-		for path := range indexed {
-			missing = append(missing, path)
-		}
-		sort.Strings(missing)
-		return fmt.Errorf("indexed knowledge file %s is missing", missing[0])
-	}
-	return nil
+	return entries, rows.Err()
 }
 
-func scanKnowledgeFileHashes(cfg *config.Instance) (map[string]string, error) {
-	files := map[string]string{}
-	err := filepath.WalkDir(cfg.KnowledgeDir(), func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symbolic link is not allowed: %s", path)
-		}
-		if entry.IsDir() && strings.HasSuffix(entry.Name(), ".assets") {
-			return filepath.SkipDir
-		}
-		if entry.IsDir() || strings.ToLower(filepath.Ext(entry.Name())) != ".md" {
-			return nil
-		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("managed Markdown is not a regular file: %s", path)
-		}
-		if info.Size() > document.MaxMarkdownBytes {
-			return fmt.Errorf("markdown file exceeds %d byte safety limit", document.MaxMarkdownBytes)
-		}
-		if err := fsutil.EnsureSingleLink(path); err != nil {
-			return err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(cfg.Root, path)
-		if err != nil {
-			return err
-		}
-		files[filepath.ToSlash(rel)] = document.HashBytes(data)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("scan published knowledge: %w", err)
+func openExisting(cfg *config.Instance) (*sql.DB, error) {
+	if _, err := os.Stat(DBPath(cfg)); err != nil {
+		return nil, err
 	}
-	return files, nil
+	return openDBReadOnly(DBPath(cfg))
 }
+
+const activeFilter = `d.retrieval_active=1 AND (d.retrieval_from_unix IS NULL OR d.retrieval_from_unix<=?) AND (d.retrieval_until_unix IS NULL OR d.retrieval_until_unix>=?)`
 
 func searchLevel(db *sql.DB, query string, limit int, useSimpleQuery bool, mode string, filterInactive bool, nowUnix int64) ([]Candidate, error) {
 	matchExpression := "?"
@@ -867,19 +705,17 @@ func searchLevel(db *sql.DB, query string, limit int, useSimpleQuery bool, mode 
 	lifecycleFilter := ""
 	args := []any{query}
 	if filterInactive {
-		lifecycleFilter = "AND d.retrieval_active=1 AND (d.retrieval_from_unix IS NULL OR d.retrieval_from_unix<=?) AND (d.retrieval_until_unix IS NULL OR d.retrieval_until_unix>=?)"
+		lifecycleFilter = "AND " + activeFilter
 		args = append(args, nowUnix, nowUnix)
 	}
 	args = append(args, limit)
 	rows, err := db.Query(fmt.Sprintf(`
-		SELECT d.id,d.path,c.id,c.ordinal,c.start_line,c.end_line,c.body_hash,
-		       f.file_hash,d.content_hash,
+		SELECT d.id,d.path,d.title,d.type,d.metadata_json,c.id,c.ordinal,c.heading_path,c.body,c.start_line,c.end_line,
 		       bm25(chunks_fts,0.0,0.0,8.0,4.0,6.0,1.0) AS rank
 		FROM chunks_fts
 		JOIN chunks c ON c.id=chunks_fts.chunk_id
 		JOIN documents d ON d.id=c.document_id
-		JOIN files f ON f.document_id=d.id AND f.path=d.path
-		WHERE chunks_fts MATCH %s AND d.layer='knowledge' %s
+		WHERE chunks_fts MATCH %s %s
 		ORDER BY rank ASC,d.id ASC,c.ordinal ASC LIMIT ?`, matchExpression, lifecycleFilter), args...)
 	if err != nil {
 		return nil, err
@@ -888,12 +724,17 @@ func searchLevel(db *sql.DB, query string, limit int, useSimpleQuery bool, mode 
 	var out []Candidate
 	for rows.Next() {
 		var item Candidate
+		var metaJSON string
+		var heading sql.NullString
 		var rank float64
-		if err := rows.Scan(&item.KnowledgeID, &item.Path, &item.ChunkID, &item.Ordinal,
-			&item.StartLine, &item.EndLine, &item.BodyHash,
-			&item.IndexedFileHash, &item.IndexedContentHash, &rank); err != nil {
+		if err := rows.Scan(&item.KnowledgeID, &item.Path, &item.Title, &item.Type, &metaJSON, &item.ChunkID, &item.Ordinal,
+			&heading, &item.Body, &item.StartLine, &item.EndLine, &rank); err != nil {
 			return nil, err
 		}
+		if err := json.Unmarshal([]byte(metaJSON), &item.Metadata); err != nil {
+			return nil, err
+		}
+		item.HeadingPath = heading.String
 		item.Score = -rank
 		item.RetrievalMode = mode
 		out = append(out, item)
@@ -961,7 +802,7 @@ func makeChunks(documentID string, body []byte, maxChars, overlap int) []chunk {
 			ordinal := len(out)
 			out = append(out, chunk{
 				ID: fmt.Sprintf("%s:%04d", documentID, ordinal), Ordinal: ordinal,
-				HeadingPath: heading, Body: text, Hash: document.HashBytes([]byte(text)),
+				HeadingPath: heading, Body: text,
 				StartLine: start + 1, EndLine: end,
 			})
 		}
@@ -1088,16 +929,6 @@ func relaxedQuery(normalized string) string {
 	return strings.Join(terms, " OR ")
 }
 
-func effectiveUpdatedAt(meta document.Metadata) string {
-	if meta.UpdatedAt != "" {
-		return meta.UpdatedAt
-	}
-	if meta.CapturedAt != "" {
-		return meta.CapturedAt
-	}
-	return ""
-}
-
 func nullableInt64(value *int64) any {
 	if value == nil {
 		return nil
@@ -1109,7 +940,10 @@ func swapFile(staged, target string) error {
 	backup := target + ".backup"
 	os.Remove(backup)
 	hadTarget := false
-	if _, err := os.Stat(target); err == nil {
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("index path %s is not a regular file", target)
+		}
 		if err := os.Rename(target, backup); err != nil {
 			return err
 		}
@@ -1132,27 +966,18 @@ func swapFile(staged, target string) error {
 const schemaSQL = `
 CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE documents(
-  id TEXT PRIMARY KEY,layer TEXT NOT NULL,path TEXT NOT NULL UNIQUE,type TEXT,title TEXT,status TEXT,
-  content_hash TEXT NOT NULL,updated_at TEXT,metadata_json TEXT NOT NULL,
+  id TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,type TEXT,title TEXT,updated_at TEXT,metadata_json TEXT NOT NULL,
+  size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,
   retrieval_active INTEGER NOT NULL CHECK(retrieval_active IN (0,1)),retrieval_from_unix INTEGER,retrieval_until_unix INTEGER
-);
-CREATE TABLE files(
-  path TEXT PRIMARY KEY,layer TEXT NOT NULL,size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,
-  file_hash TEXT NOT NULL,document_id TEXT NOT NULL,indexed_at TEXT NOT NULL,
-  FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
 );
 CREATE TABLE chunks(
   id TEXT PRIMARY KEY,document_id TEXT NOT NULL,ordinal INTEGER NOT NULL,heading_path TEXT,
-  body TEXT NOT NULL,body_hash TEXT NOT NULL,start_line INTEGER,end_line INTEGER,
-  UNIQUE(document_id,ordinal),FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+  body TEXT NOT NULL,start_line INTEGER,end_line INTEGER,
+  UNIQUE(document_id,ordinal)
 );
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
   document_id UNINDEXED,chunk_id UNINDEXED,title,headings,properties,body,
   tokenize='simple 0',
   prefix='2 3 4'
-);
-CREATE TABLE operations(
-  id TEXT PRIMARY KEY,kind TEXT NOT NULL,state TEXT NOT NULL,started_at TEXT NOT NULL,
-  finished_at TEXT,detail_json TEXT
 );
 `

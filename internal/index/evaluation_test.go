@@ -9,7 +9,6 @@ import (
 
 	"llm-wiki/internal/config"
 	"llm-wiki/internal/document"
-	"llm-wiki/internal/governance"
 	"llm-wiki/internal/vault"
 )
 
@@ -38,12 +37,12 @@ func TestRetrievalQualityEvaluation(t *testing.T) {
 	documents := []retrievalEvalDocument{
 		{Key: "stable-ir", Title: "LLVM 稳定中间表示", Aliases: []string{"LLVM IR"}, Tags: []string{"编译器架构"}, Body: "LLVM 的稳定 IR 连接 Clang 前端和目标后端，通过统一中间表示实现组件解耦。"},
 		{Key: "pass-manager", Title: "LLVM 新 Pass Manager", Tags: []string{"优化器"}, Body: "新 Pass Manager 缓存 analysis 分析结果；IR 发生变化时必须执行 analysis invalidation，使失效范围保持正确。"},
-		{Key: "opaque-pointers", Title: "LLVM Opaque Pointers 迁移", Aliases: []string{"opaque pointer"}, Body: "Opaque Pointers 移除指针元素类型。迁移 typed pointer 代码时应从 load、store 或 GEP 指令获取实际类型。"},
-		{Key: "orc-jit", Title: "LLVM ORC JIT", Tags: []string{"JIT"}, Body: "ORC JIT 使用 ExecutionSession、JITDylib 和 MaterializationUnit 组织按需编译、符号解析与并发物化。"},
-		{Key: "thinlto", Title: "ThinLTO 增量链接", Body: "ThinLTO 通过模块摘要索引执行跨模块导入，并利用缓存支持增量链接和并行后端优化。"},
+		{Key: "opaque-pointers", Title: "LLVM Opaque Pointers 迁移", Aliases: []string{"opaque pointer", "不透明指针"}, Body: "Opaque Pointers 移除指针元素类型。迁移 typed pointer 代码时应从 load、store 或 GEP 指令获取实际类型。"},
+		{Key: "orc-jit", Title: "LLVM ORC JIT", Tags: []string{"JIT"}, Aliases: []string{"即时编译"}, Body: "ORC JIT 使用 ExecutionSession、JITDylib 和 MaterializationUnit 组织按需编译、符号解析与并发物化。"},
+		{Key: "thinlto", Title: "ThinLTO 增量链接", Aliases: []string{"链接时优化", "LTO"}, Body: "ThinLTO 通过模块摘要索引执行跨模块导入，并利用缓存支持增量链接和并行后端优化。"},
 		{Key: "tablegen", Title: "TableGen 记录生成", Body: "TableGen 使用 record、class 和 multiclass 描述指令、寄存器及匹配规则，再由后端生成器输出 C++ 表。"},
 		{Key: "mlir", Title: "MLIR Dialect 转换", Aliases: []string{"方言转换"}, Body: "MLIR Dialect Conversion 由 ConversionTarget、RewritePatternSet 和 TypeConverter 共同定义合法化与类型转换。"},
-		{Key: "sanitizer", Title: "AddressSanitizer 内存检测", Aliases: []string{"ASan"}, Body: "AddressSanitizer 通过 shadow memory 和编译期插桩检测越界访问、use after free 等内存错误。"},
+		{Key: "sanitizer", Title: "AddressSanitizer 内存检测", Aliases: []string{"ASan", "地址消毒器"}, Body: "AddressSanitizer 通过 shadow memory 和编译期插桩检测越界访问、use after free 等内存错误。"},
 		{Key: "dwarf", Title: "LLVM DWARF 调试信息", Body: "LLVM 调试元数据在代码生成阶段映射为 DWARF DIE、location list 和 line table，供调试器恢复源码位置。"},
 		{Key: "clang-modules", Title: "Clang Modules 模块缓存", Body: "Clang Modules 将头文件映射为模块并生成 PCM；module cache key 必须包含编译选项和依赖状态。"},
 		{Key: "lld", Title: "LLD 符号解析", Body: "LLD 链接器按强弱定义、可见性和归档抽取规则解析 symbol，并在重定位阶段写入最终地址。"},
@@ -64,10 +63,24 @@ func TestRetrievalQualityEvaluation(t *testing.T) {
 		{Natural: "LLD 根据什么规则选择强弱符号？", Rewritten: "LLD 链接器 强弱 symbol 符号解析", Relevant: "lld"},
 		{Natural: "libc++ 怎样维护标准库二进制兼容？", Rewritten: "libc++ ABI version inline namespace 二进制兼容", Relevant: "libcxx-abi"},
 	}
+	// Synonyms, translations, and abbreviations that appear only in aliases.
+	aliasQueries := []retrievalEvalQuery{
+		{Natural: "不透明指针", Relevant: "opaque-pointers"},
+		{Natural: "方言转换", Relevant: "mlir"},
+		{Natural: "地址消毒器", Relevant: "sanitizer"},
+		{Natural: "ASan", Relevant: "sanitizer"},
+		{Natural: "链接时优化", Relevant: "thinlto"},
+		{Natural: "即时编译", Relevant: "orc-jit"},
+	}
 
 	cfg, ids := createRetrievalEvaluationWiki(t, documents)
 	natural := evaluateRetrieval(t, cfg, ids, queries, false)
 	rewritten := evaluateRetrieval(t, cfg, ids, queries, true)
+	aliases := evaluateRetrieval(t, cfg, ids, aliasQueries, false)
+	t.Logf("aliases recall@5=%.3f MRR=%.3f", aliases.RecallAt5, aliases.MRR)
+	if aliases.RecallAt5 < 1.0 || aliases.MRR < 0.90 {
+		t.Fatalf("alias retrieval quality regressed: %#v", aliases)
+	}
 	t.Logf("natural recall@5=%.3f precision@5=%.3f MRR=%.3f nDCG@5=%.3f", natural.RecallAt5, natural.PrecisionAt5, natural.MRR, natural.NDCGAt5)
 	t.Logf("rewritten recall@5=%.3f precision@5=%.3f MRR=%.3f nDCG@5=%.3f", rewritten.RecallAt5, rewritten.PrecisionAt5, rewritten.MRR, rewritten.NDCGAt5)
 	if natural.RecallAt5 < 0.80 || natural.PrecisionAt5 < 0.16 || natural.MRR < 0.70 || natural.NDCGAt5 < 0.75 {
@@ -86,7 +99,7 @@ func BenchmarkSearchScale(b *testing.B) {
 			b.ReportMetric(float64(count), "documents")
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				result, err := Search(cfg, query, 8)
+				result, err := Search(cfg, query, SearchOptions{Limit: 8})
 				if err != nil || len(result.Candidates) == 0 {
 					b.Fatalf("search failed at scale %d: %#v %v", count, result, err)
 				}
@@ -139,16 +152,11 @@ func writeEvaluationKnowledge(tb testing.TB, cfg *config.Instance, at time.Time,
 		tb.Fatal(err)
 	}
 	body := []byte(fmt.Sprintf("# %s\n\n%s\n", title, text))
-	governanceVersion, err := governance.Version(cfg)
-	if err != nil {
-		tb.Fatal(err)
-	}
 	meta := document.Metadata{
-		SchemaVersion: document.CurrentSchema, ID: id, Type: "note", Title: title, Status: "published",
-		PublishedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339), ContentHash: document.HashBytes(body),
-		Tags: tags, Aliases: aliases, GovernanceVersion: governanceVersion,
-		Lineage: []document.LineageRef{{InboxID: "inbox_01arz3ndektsv4rrffq69g5fav", PayloadHash: document.HashBytes([]byte("evaluation-source")), Source: "retrieval-evaluation", CapturedAt: at.Format(time.RFC3339)}},
-		Extra:   map[string]any{"category": "learning", "description": "Retrieval evaluation fixture", "lifecycle": "current"},
+		ID: id, Type: "note", Title: title,
+		PublishedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339),
+		Tags: tags, Aliases: aliases,
+		Extra: map[string]any{"category": "learning", "description": "Retrieval evaluation fixture", "lifecycle": "current"},
 	}
 	path := filepath.Join(cfg.Root, filepath.FromSlash(document.KnowledgePath(cfg.Paths.Knowledge, meta)))
 	if err := document.Write(path, meta, body); err != nil {
@@ -165,7 +173,7 @@ func evaluateRetrieval(t *testing.T, cfg *config.Instance, ids map[string]string
 		if rewritten {
 			query = item.Rewritten
 		}
-		result, err := Search(cfg, query, 10)
+		result, err := Search(cfg, query, SearchOptions{Limit: 10})
 		if err != nil {
 			t.Fatalf("query %q failed: %v", query, err)
 		}

@@ -29,10 +29,6 @@ func newTemplateUpgradeCommand(rt *Runtime) *cobra.Command {
 				}
 				return rt.Success("template.upgrade.plan", ref, plan, nil, nil)
 			}
-			recoveryWarnings, err := recoverIfNeeded(cfg, rt.DryRun)
-			if err != nil {
-				return err
-			}
 			var lock *vault.Lock
 			if !rt.DryRun {
 				lock, err = vault.AcquireWrite(cfg, 5*time.Second)
@@ -51,7 +47,7 @@ func newTemplateUpgradeCommand(rt *Runtime) *cobra.Command {
 			}
 			return rt.Success("template.upgrade.apply", ref, map[string]any{
 				"plan": plan, "dry_run": rt.DryRun, "kept_conflicts": keepConflicts,
-			}, recoveryWarnings, affected)
+			}, nil, affected)
 		},
 	}
 	cmd.Flags().BoolVar(&planMode, "plan", false, "preview the three-way upgrade")

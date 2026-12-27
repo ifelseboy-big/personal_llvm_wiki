@@ -18,7 +18,6 @@ import (
 	"llm-wiki/internal/governance"
 	"llm-wiki/internal/inbox"
 	indexstore "llm-wiki/internal/index"
-	"llm-wiki/internal/promote"
 	"llm-wiki/internal/skill"
 	"llm-wiki/internal/templates"
 	"llm-wiki/internal/vault"
@@ -73,9 +72,10 @@ func newRootCommand(rt *Runtime) *cobra.Command {
 	root.AddCommand(newTemplateCommand(rt))
 	root.AddCommand(newInboxCommand(rt))
 	root.AddCommand(newIndexCommand(rt))
+	root.AddCommand(newPublishCommand(rt))
 	root.AddCommand(newQueryCommand(rt))
 	root.AddCommand(newShowCommand(rt))
-	root.AddCommand(newPromoteCommand(rt))
+	root.AddCommand(newListCommand(rt))
 	root.AddCommand(newSkillCommand(rt))
 	root.AddCommand(newUpdateCommand(rt))
 	return root
@@ -100,44 +100,6 @@ func resolveWiki(rt *Runtime) (*config.Instance, *WikiRef, error) {
 
 func wikiRef(cfg *config.Instance) *WikiRef {
 	return &WikiRef{ID: cfg.InstanceID, Name: cfg.Name, Path: cfg.Root}
-}
-
-func recoverIfNeeded(cfg *config.Instance, dryRun bool) ([]string, error) {
-	if dryRun {
-		pending, err := promote.PendingOperations(cfg)
-		if err != nil {
-			return nil, E("RECOVERY_INSPECTION_FAILED", "cannot inspect interrupted wiki transactions", ExitIO, err)
-		}
-		if len(pending) > 0 {
-			err := E("RECOVERY_REQUIRED", "dry-run cannot continue while interrupted transactions require recovery", ExitConflict, nil)
-			err.Details = map[string]any{"operations": pending}
-			return nil, err
-		}
-		return nil, nil
-	}
-	actions, err := promote.Recover(cfg)
-	if err != nil {
-		if errors.Is(err, vault.ErrLocked) {
-			return nil, E("WIKI_LOCKED", "wiki is locked by another writer", ExitLock, err)
-		}
-		return nil, E("RECOVERY_FAILED", "cannot recover interrupted wiki transaction", ExitIO, err)
-	}
-	if len(actions) == 0 {
-		return nil, nil
-	}
-	if _, err := indexstore.Rebuild(cfg); err != nil {
-		return nil, E("RECOVERY_INDEX_FAILED", "files recovered but index rebuild failed", ExitIndex, err)
-	}
-	warnings := make([]string, 0, len(actions))
-	for _, action := range actions {
-		if action.Action == "index_required" {
-			if err := promote.CompleteOperation(cfg, action.OperationID); err != nil {
-				return nil, E("RECOVERY_FINALIZE_FAILED", "index rebuilt but transaction could not be finalized", ExitIO, err)
-			}
-		}
-		warnings = append(warnings, fmt.Sprintf("recovered operation %s: %s", action.OperationID, action.Action))
-	}
-	return warnings, nil
 }
 
 func newInitCommand(rt *Runtime) *cobra.Command {
@@ -252,11 +214,10 @@ func newInitCommand(rt *Runtime) *cobra.Command {
 				}
 			}
 			if !rt.DryRun {
-				indexResult, indexErr := indexstore.Rebuild(result.Config)
-				if indexErr != nil {
+				if _, indexErr := indexstore.Rebuild(result.Config); indexErr != nil {
 					warnings = append(warnings, "wiki initialized but empty index creation failed: "+indexErr.Error())
 				} else {
-					result.CreatedFiles = append(result.CreatedFiles, indexResult.Path)
+					result.CreatedFiles = append(result.CreatedFiles, indexstore.RelPath(result.Config))
 				}
 			}
 			files := append([]string{}, result.CreatedFiles...)
@@ -340,7 +301,7 @@ func newStatusCommand(rt *Runtime) *cobra.Command {
 			}
 			policy, policyErr := governance.Load(cfg)
 			if policyErr != nil {
-				return E("CONTENT_PACK_INVALID", "cannot load the instance-bound content pack", ExitValidation, policyErr)
+				return E("CONTENT_PACK_INVALID", "cannot load the content pack", ExitValidation, policyErr)
 			}
 			counts := map[string]int{"pending_inbox": 0, "processed_inbox": 0, "knowledge": 0}
 			problems := []string{}
@@ -351,43 +312,71 @@ func newStatusCommand(rt *Runtime) *cobra.Command {
 			for _, problem := range inboxProblems {
 				problems = append(problems, problem.Error())
 			}
-			knowledgeDocs, knowledgeProblems := document.ScanMarkdown(cfg.KnowledgeDir())
+			knowledgeDocs, knowledgeProblems := scanKnowledge(cfg)
 			counts["knowledge"] = len(knowledgeDocs)
-			for _, doc := range knowledgeDocs {
-				rel, relErr := filepath.Rel(cfg.Root, doc.Path)
-				if relErr != nil || filepath.ToSlash(rel) != document.KnowledgePath(cfg.Paths.Knowledge, doc.Metadata) {
-					problems = append(problems, "knowledge path is not canonical: "+doc.Path)
-				}
-				if validateErr := doc.ValidateStoredAttachments(); validateErr != nil {
-					problems = append(problems, doc.Path+": "+validateErr.Error())
-				} else if governanceErr := governance.ValidateStored(cfg, doc, time.Now()); governanceErr != nil {
-					problems = append(problems, doc.Path+": "+governanceErr.Error())
-				}
-			}
-			for _, problem := range knowledgeProblems {
-				problems = append(problems, problem.Error())
-			}
-			activePromotions, promotionErr := promote.ActiveCount(cfg)
-			if promotionErr != nil {
-				problems = append(problems, promotionErr.Error())
-			}
-			_, indexErr := os.Stat(filepath.Join(cfg.RuntimeDir(), "index.sqlite"))
+			problems = append(problems, knowledgeProblems...)
+			_, indexErr := os.Stat(indexstore.DBPath(cfg))
 			data := map[string]any{
 				"documents": counts, "problems": problems,
 				"index_exists": indexErr == nil,
-				"template":     cfg.Template, "content_pack": map[string]any{
-					"name": policy.Name, "version": policy.Version, "governance_version": policy.GovernanceVersion,
-				}, "active_promotions": activePromotions,
+				"template":     cfg.Template,
+				"content_pack": map[string]any{"name": policy.Name, "version": policy.Version},
 			}
-			return rt.Success("status", ref, data, problems, nil)
+			warnings := append(append([]string{}, problems...), contentPackWarnings(cfg, policy)...)
+			return rt.Success("status", ref, data, warnings, nil)
 		},
 	}
+}
+
+// scanKnowledge returns readable Knowledge with a valid identity and lists the
+// errors that make a file unreadable or unreferenceable.
+func scanKnowledge(cfg *config.Instance) ([]*document.Document, []string) {
+	docs, scanProblems := document.ScanMarkdown(cfg.KnowledgeDir())
+	problems := []string{}
+	for _, problem := range scanProblems {
+		if !errors.Is(problem, os.ErrNotExist) {
+			problems = append(problems, problem.Error())
+		}
+	}
+	byID := map[string][]string{}
+	valid := make([]*document.Document, 0, len(docs))
+	for _, doc := range docs {
+		rel, _ := filepath.Rel(cfg.Root, doc.Path)
+		rel = filepath.ToSlash(rel)
+		if err := doc.Validate("knowledge"); err != nil {
+			problems = append(problems, rel+": "+err.Error())
+			continue
+		}
+		byID[doc.Metadata.ID] = append(byID[doc.Metadata.ID], rel)
+		valid = append(valid, doc)
+	}
+	for id, paths := range byID {
+		if len(paths) > 1 {
+			problems = append(problems, fmt.Sprintf("duplicate knowledge id %s: %s", id, strings.Join(paths, ", ")))
+		}
+	}
+	return valid, governance.SortedWarnings(problems)
+}
+
+// contentPackWarnings reports, without blocking, when the installed content
+// pack differs from the instance record or from the CLI's built-in version.
+func contentPackWarnings(cfg *config.Instance, policy *governance.Policy) []string {
+	var warnings []string
+	if policy.Name != cfg.Template.Name || policy.Version != cfg.Template.Version {
+		warnings = append(warnings, fmt.Sprintf("content-pack.json is %s@%s but llm-wiki.toml records %s@%s; run llm-wiki template upgrade --plan",
+			policy.Name, policy.Version, cfg.Template.Name, cfg.Template.Version))
+	}
+	if manifest, err := templates.LoadManifest(cfg.Template.Name); err == nil && manifest.Version != cfg.Template.Version {
+		warnings = append(warnings, fmt.Sprintf("template %s %s is available (installed %s); run llm-wiki template upgrade --plan",
+			manifest.Name, manifest.Version, cfg.Template.Version))
+	}
+	return warnings
 }
 
 func newDoctorCommand(rt *Runtime) *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
-		Short: "Validate wiki invariants and report repairs",
+		Short: "Report errors that block reading, and content-pack warnings",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cfg, ref, err := resolveWiki(rt)
@@ -395,129 +384,83 @@ func newDoctorCommand(rt *Runtime) *cobra.Command {
 				return err
 			}
 			type check struct {
-				Name    string `json:"name"`
-				OK      bool   `json:"ok"`
-				Message string `json:"message"`
+				Name     string   `json:"name"`
+				OK       bool     `json:"ok"`
+				Message  string   `json:"message"`
+				Problems []string `json:"problems"`
 			}
-			policy, policyErr := governance.Load(cfg)
-			checks := []check{{Name: "config", OK: true, Message: "schema and managed paths are valid"}}
-			if policyErr != nil {
-				checks = append(checks, check{Name: "content-pack", OK: false, Message: policyErr.Error()})
-			} else {
-				checks = append(checks, check{Name: "content-pack", OK: true, Message: policy.Name + "@" + policy.Version + " policy is valid"})
-			}
+			checks := []check{{Name: "config", OK: true, Message: "schema and managed paths are valid", Problems: []string{}}}
 			attention := []string{}
-			inboxDocs, inboxProblems := inbox.List(cfg, "")
-			inboxIDs := map[string]bool{}
-			for _, doc := range inboxDocs {
-				err := error(nil)
-				if inboxIDs[doc.Metadata.ID] {
-					err = fmt.Errorf("duplicate inbox id %s", doc.Metadata.ID)
-				}
-				inboxIDs[doc.Metadata.ID] = true
-				checks = append(checks, check{Name: "inbox:" + doc.Metadata.ID, OK: err == nil, Message: errorMessage(err, "valid")})
-			}
-			for _, problem := range inboxProblems {
-				checks = append(checks, check{Name: "inbox:parse", OK: false, Message: problem.Error()})
-			}
-			knowledgeDocs, knowledgeProblems := document.ScanMarkdown(cfg.KnowledgeDir())
-			knowledgeIDs := map[string]bool{}
-			for _, doc := range knowledgeDocs {
-				err := doc.ValidateStoredAttachments()
-				rel, relErr := filepath.Rel(cfg.Root, doc.Path)
-				if err == nil && (relErr != nil || filepath.ToSlash(rel) != document.KnowledgePath(cfg.Paths.Knowledge, doc.Metadata)) {
-					err = errors.New("knowledge path is not canonical")
-				}
-				if knowledgeIDs[doc.Metadata.ID] {
-					err = fmt.Errorf("duplicate knowledge id %s", doc.Metadata.ID)
-				}
-				knowledgeIDs[doc.Metadata.ID] = true
-				checks = append(checks, check{Name: "knowledge:" + doc.Metadata.ID, OK: err == nil, Message: errorMessage(err, "valid")})
-				if err == nil && policyErr == nil {
-					if governanceErr := governance.ValidateStored(cfg, doc, time.Now()); governanceErr != nil {
-						checks = append(checks, check{Name: "knowledge-governance:" + doc.Metadata.ID, OK: false, Message: governanceErr.Error()})
-						continue
-					}
-					assessment, assessmentErr := governance.AssessStoredLifecycle(cfg, doc.Metadata, time.Now())
-					if assessmentErr != nil {
-						checks = append(checks, check{Name: "knowledge-lifecycle:" + doc.Metadata.ID, OK: false, Message: assessmentErr.Error()})
-						continue
-					}
-					attention = append(attention, assessment.Warnings...)
-					checks = append(checks, check{
-						Name: "knowledge-governance:" + doc.Metadata.ID, OK: true,
-						Message: "content-pack metadata, lineage, and stable relations are valid",
-					})
-					if reciprocalErr := governance.ValidateReciprocalRelations(cfg, doc); reciprocalErr != nil {
-						checks = append(checks, check{Name: "knowledge-relations:" + doc.Metadata.ID, OK: false, Message: reciprocalErr.Error()})
-					}
-				}
-			}
-			for _, problem := range knowledgeProblems {
-				checks = append(checks, check{Name: "knowledge:parse", OK: false, Message: problem.Error()})
-			}
-			indexStatus, indexErr := indexstore.GetStatus(cfg)
-			if indexErr != nil {
-				checks = append(checks, check{Name: "index", OK: false, Message: indexErr.Error() + "; run index rebuild"})
+			policy, policyErr := governance.Load(cfg)
+			if policyErr != nil {
+				checks = append(checks, check{Name: "content-pack", Message: "content pack cannot be loaded", Problems: []string{policyErr.Error()}})
 			} else {
-				expectedCounts := map[string]int{"knowledge": len(knowledgeDocs)}
-				policyHash := ""
-				policyHashErr := policyErr
-				if policyHashErr == nil {
-					policyHash, policyHashErr = policy.Hash()
-				}
-				indexOK := indexStatus.Exists && indexStatus.SchemaVersion == indexstore.SchemaVersion &&
-					indexStatus.Tokenizer == "simple" &&
-					indexStatus.TokenizerVersion != "" && indexStatus.TokenizerCommit != "" &&
-					indexStatus.QueryPlannerVersion == indexstore.QueryPlannerVersion && policyHashErr == nil &&
-					indexStatus.ContentPackName == policy.Name && indexStatus.ContentPackVersion == policy.Version &&
-					indexStatus.GovernanceVersion == policy.GovernanceVersion && indexStatus.ContentPackHash == policyHash
-				message := "index schema, tokenizer, content pack, and document counts match files"
-				for layer, expected := range expectedCounts {
-					indexOK = indexOK && indexStatus.Documents[layer] == expected
-				}
-				if indexOK {
-					if probeErr := indexstore.ProbeTokenizer(cfg); probeErr != nil {
-						indexOK = false
-						message = "simple tokenizer probe failed: " + probeErr.Error() + "; run index rebuild"
-					}
-				}
-				if indexOK {
-					updatePlan, planErr := indexstore.Update(cfg, true)
-					if planErr != nil {
-						indexOK = false
-					} else {
-						indexOK = !updatePlan.FullRebuild && updatePlan.Added == 0 && updatePlan.Changed == 0 && updatePlan.Deleted == 0
-					}
-				}
-				if !indexOK {
-					if !strings.HasPrefix(message, "simple tokenizer probe failed:") {
-						message = "index is missing, outdated, or stale; run index rebuild"
-					}
-				}
-				checks = append(checks, check{Name: "index", OK: indexOK, Message: message})
+				checks = append(checks, check{Name: "content-pack", OK: true, Message: policy.Name + "@" + policy.Version, Problems: []string{}})
+				attention = append(attention, contentPackWarnings(cfg, policy)...)
 			}
-			ok := true
+
+			inboxDocs, inboxErrs := inbox.List(cfg, "")
+			inboxProblems := []string{}
+			for _, problem := range inboxErrs {
+				inboxProblems = append(inboxProblems, problem.Error())
+			}
+			checks = append(checks, check{Name: "inbox", OK: len(inboxProblems) == 0,
+				Message: fmt.Sprintf("%d registered notes", len(inboxDocs)), Problems: inboxProblems})
+
+			knowledgeDocs, knowledgeProblems := scanKnowledge(cfg)
+			checks = append(checks, check{Name: "knowledge", OK: len(knowledgeProblems) == 0,
+				Message: fmt.Sprintf("%d readable documents", len(knowledgeDocs)), Problems: knowledgeProblems})
+			if policyErr == nil {
+				known := map[string]*document.Document{}
+				for _, doc := range knowledgeDocs {
+					if known[doc.Metadata.ID] == nil {
+						known[doc.Metadata.ID] = doc
+					}
+				}
+				now := time.Now()
+				for _, doc := range knowledgeDocs {
+					rel, _ := filepath.Rel(cfg.Root, doc.Path)
+					for _, warning := range policy.Check(doc, known, now) {
+						attention = append(attention, filepath.ToSlash(rel)+": "+warning)
+					}
+					attention = append(attention, policy.Lifecycle(doc.Metadata, now).Warnings...)
+				}
+			}
+
+			indexCheck := check{Name: "index", OK: true, Problems: []string{}}
+			if status, statusErr := indexstore.GetStatus(cfg); statusErr != nil {
+				indexCheck.Message = "index cannot be read; it is rebuilt on the next query"
+				attention = append(attention, "index: "+statusErr.Error())
+			} else if !status.Exists {
+				indexCheck.Message = "index does not exist yet; it is built on the next query"
+			} else if probeErr := indexstore.ProbeTokenizer(cfg); probeErr != nil {
+				indexCheck.OK = false
+				indexCheck.Message = "simple tokenizer probe failed"
+				indexCheck.Problems = []string{probeErr.Error()}
+			} else if plan, planErr := indexstore.Update(cfg, true); planErr != nil {
+				indexCheck.Message = "index freshness cannot be checked"
+				attention = append(attention, "index: "+planErr.Error())
+			} else if plan.FullRebuild || plan.Added+plan.Changed+plan.Deleted > 0 {
+				indexCheck.Message = "index is behind the knowledge files; it refreshes on the next query"
+			} else {
+				indexCheck.Message = fmt.Sprintf("%d documents indexed", status.Documents)
+			}
+			checks = append(checks, indexCheck)
+
+			healthy := true
 			for _, c := range checks {
-				ok = ok && c.OK
+				healthy = healthy && c.OK
 			}
 			attention = governance.SortedWarnings(attention)
-			data := map[string]any{"healthy": ok, "checks": checks, "attention": attention}
-			if !ok {
-				err := E("DOCTOR_CHECK_FAILED", "wiki invariants failed", ExitValidation, nil)
+			data := map[string]any{"healthy": healthy, "checks": checks, "attention": attention}
+			if !healthy {
+				err := E("DOCTOR_CHECK_FAILED", "wiki has errors that block reading", ExitValidation, nil)
 				err.Details = data
 				return err
 			}
 			return rt.Success("doctor", ref, data, attention, nil)
 		},
 	}
-}
-
-func errorMessage(err error, success string) string {
-	if err == nil {
-		return success
-	}
-	return err.Error()
 }
 
 func newTemplateCommand(rt *Runtime) *cobra.Command {

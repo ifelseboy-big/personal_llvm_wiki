@@ -1,7 +1,7 @@
 name = "personal"
-version = "2.0.2"
+version = "3.0.0"
 schema_version = 1
-description = "内容包驱动的个人知识库：四个正交领域、六种文档用途与五个可审计 Vault Agent Workflow"
+description = "内容包驱动的个人知识库：四个正交领域、六种文档用途，AI 整理、人确认后发布"
 content_pack = "content-pack.json"
 
 managed_files = [
@@ -10,12 +10,11 @@ managed_files = [
   "LLM-WIKI.md",
   "rules/inbox.md",
   "rules/content.md",
-  "rules/promote.md",
+  "rules/publish.md",
   "rules/index.md",
   "rules/quality.md",
   "workflows/capture.md",
   "workflows/organize.md",
-  "workflows/publish.md",
   "workflows/maintain.md",
   "workflows/query.md",
   "templates/inbox/capture.md",

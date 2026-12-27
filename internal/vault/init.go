@@ -99,8 +99,6 @@ func Init(opts InitOptions) (*InitResult, error) {
 	dirs := []string{
 		cfg.Paths.Inbox, cfg.Paths.Knowledge,
 		cfg.Paths.Templates, cfg.Paths.Rules,
-		filepath.Join(cfg.Paths.Runtime, "promotions"),
-		filepath.Join(cfg.Paths.Runtime, "transactions"),
 		filepath.Join(cfg.Paths.Runtime, "locks"),
 		filepath.Join(cfg.Paths.Runtime, "logs"),
 		filepath.Join(cfg.Paths.Runtime, "cache"),

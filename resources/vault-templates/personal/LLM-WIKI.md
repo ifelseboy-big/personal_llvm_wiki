@@ -8,7 +8,7 @@ tags:
 
 # LLM Wiki 使用入口
 
-日常只需要 Add 和 Query。Vault Agent 根据 `content-pack.json` 选择领域、知识结构和 Workflow；CLI 负责路径安全、哈希、冻结批准、事务恢复和可信回读。
+日常只需要两件事：让 Agent 保存资料（Add），向 Agent 提问（Query）。Agent 负责整理，你负责确认；CLI 负责安全写入和检索。
 
 ## 首次使用
 
@@ -17,53 +17,55 @@ llm-wiki status --wiki <vault-root> --json --no-interactive
 llm-wiki doctor --wiki <vault-root> --json --no-interactive
 ```
 
-两条命令应返回当前内容包 identity，且 doctor 为 healthy。不要手工初始化 `knowledge/`，也不要把模板中的 prompt 注释当成正式内容。
+doctor 为 healthy 即可使用。warning 只是提示，不影响读写。
 
-## Add：先可靠保存
+## Add：先保存
 
-告诉 Agent“记住/保存/收集这段内容”。Capture 会把输入保存为可编辑的 pending Inbox，不会查询、整理或直接发布 Knowledge。
+告诉 Agent“记住/保存/收集这段内容”。资料会保存为可编辑的 pending Inbox，不会自动整理或发布。
 
 ```bash
 llm-wiki inbox add ./article.pdf --title "登录功能资料" --wiki <vault-root> --json --no-interactive
 llm-wiki inbox list --status pending --wiki <vault-root> --json --no-interactive
 ```
 
-文本从 stdin 输入时必须提供 `--name`。多文件使用 batch manifest，note 可省略；任一输入预检失败时零写入。
-
-每次添加创建 `inbox/YYYY-MM-DD-初步功能名称/`，根部 `index.md` 写入本次内容简述及文件链接，笔记放 `docs/`，原始附件按需放并列的 `attachments/`；批量采集相同 title 共用主题目录。单输入 `--summary` 或 batch 每项 `summary` 可提供简述，缺省时按标题和文件名生成概览。重名追加序号。可直接编辑、改名、在 Inbox 内移动或删除，不必维护哈希；ID 保留在笔记元数据中。已有 `item.md + payload/` 可直接继续整理发布，不要求迁移、改名或维护旧哈希。
-
-## Query：只回答已发布事实
-
-```bash
-llm-wiki query "问题" --wiki <vault-root> --json --no-interactive
-llm-wiki show <knowledge-id> --wiki <vault-root> --json --no-interactive
-```
-
-Query 只使用 CLI 回读验证后的 Knowledge。没有足够证据时会明确说明，不读取 Inbox、草稿或 SQLite 行兜底。
+每次添加生成 `inbox/YYYY-MM-DD-初步功能名称/`：根部 `index.md` 记录简述和文件链接，笔记在 `docs/`，原始附件按需放在 `attachments/`。Inbox 可以随意编辑、改名、移动或删除。
 
 ## 整理与发布
 
-要求 Agent 整理指定 Inbox 时，它会读取原始 payload、查重、独立选择 category/type，在 `knowledge/` 外生成草稿并准备 N:M Promotion。
+让 Agent 整理指定 Inbox。它会阅读原文、查重、选择 category 和 type，在 `knowledge/` 外写好草稿，然后给你看预览：
 
-按用途选择文档即可：方案说明记录目标、做法与理由；操作指南记录执行步骤与交接；知识笔记解释主题或学习所得；配置说明记录设置；规则说明记录判定条件；复盘总结记录结果与经验。具体类型名和字段以 `content-pack.json.types` 为准，同一主题不因涉及不同阶段或多种材料而强制拆篇。
+```bash
+llm-wiki publish draft.md --dry-run --wiki <vault-root> --json --no-interactive
+```
 
-发布分为两个明确阶段：
+预览列出每篇是新建还是更新、目标路径、完整内容或 diff、要复制的附件和 warning。你确认后 Agent 才会正式发布。更新时旧版本会保存到 `.llm-wiki/history/`，来源 Inbox 会标记为 processed，引用的附件复制到文档旁边的 `.assets/`，之后清理 Inbox 不会影响已发布内容。
 
-1. Agent 运行 plan/diff，展示 promotion ID、plan hash、目标、随文档复制的附件路径/大小/哈希、consume 决策和完整 diff，然后停止。
-2. 你针对该冻结计划明确批准后，Agent 才能 apply。原始附件会复制到每篇 Knowledge 文档相邻的 `.assets/` 目录，清理 Inbox 后仍由 Knowledge 独立保存；计划发生任何变化都必须重新展示和批准。
+按用途选择文档：方案说明、操作指南、知识笔记、配置说明、规则说明、复盘总结。具体类型名和字段以 `content-pack.json` 为准。
+
+你也可以直接编辑 `knowledge/` 中的文件，改动会在下次查询时自动进入索引。
+
+## Query：只回答已发布的知识
+
+```bash
+llm-wiki query "问题" --wiki <vault-root> --json --no-interactive
+llm-wiki list --wiki <vault-root> --json --no-interactive
+llm-wiki show <knowledge-id> --wiki <vault-root> --json --no-interactive
+```
+
+Agent 会换几组关键词检索，必要时浏览 `list` 目录，再用 `show` 读全文回答。知识库没有相关内容时会直接说明，不拿 Inbox 或常识冒充知识库结论。觉得回答有价值时，可以让 Agent 把它保存到 Inbox，之后再整理发布。
 
 ## 维护
 
-“检查知识库”是只读操作；“处理这些问题”才允许先采集维护依据、生成草稿和 Promotion。失效、替代、合并和更正都保留历史并经过同样的冻结批准，不直接修改或删除 `knowledge/`。
+“检查知识库”是只读操作；“处理这些问题”才会生成草稿，并同样经过预览和确认。失效、替代和合并通过生命周期与关系字段表达，不删除历史文件。
 
-## 目录边界
+## 目录
 
-| 目录 | 用途 | 事实属性 |
-| --- | --- | --- |
-| `inbox/` | 原始 payload 与初步整理 | 临时，不用于 Query 回答 |
-| `knowledge/` | 明确批准的自包含知识 | 唯一可信事实源 |
-| `.llm-wiki/promotions/` | 冻结计划、diff 与状态 | 审阅和恢复数据 |
-| `.llm-wiki/index.sqlite` | 候选索引 | 可重建缓存 |
-| `content-pack.json`、`rules/`、`templates/`、`workflows/` | 声明式治理与 Agent 资源 | 非用户事实 |
+| 目录 | 用途 |
+| --- | --- |
+| `inbox/` | 原始资料与初步整理，临时 |
+| `knowledge/` | 经你确认的知识，唯一事实源 |
+| `.llm-wiki/history/` | 被发布覆盖前的旧版本 |
+| `.llm-wiki/index.sqlite` | 检索索引，可随时删除重建 |
+| `content-pack.json`、`rules/`、`templates/`、`workflows/` | 分类、模板与 Agent 规则 |
 
-Obsidian、Bases、Properties 和 wikilink 都是可选展示增强，不是正确性或运行依赖。
+Obsidian 等编辑器只是可选的查看工具，不是运行依赖。

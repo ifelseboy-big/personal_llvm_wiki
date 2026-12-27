@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	SkillVersion    = "1.1.1"
+	SkillVersion    = "1.2.0"
 	manifestSchema  = 1
 	manifestName    = ".llm-wiki-install.json"
 	installLockName = ".llm-wiki-install.lock"

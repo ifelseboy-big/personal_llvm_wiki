@@ -14,7 +14,7 @@ import (
 )
 
 func TestInstallUpdateAndUninstallOwnedFiles(t *testing.T) {
-	if manifestSchema != 1 || SkillVersion != "1.1.1" {
+	if manifestSchema != 1 || SkillVersion != "1.2.0" {
 		t.Fatalf("skill contracts must match current versions: schema=%d content=%s", manifestSchema, SkillVersion)
 	}
 	root := t.TempDir()
@@ -36,7 +36,8 @@ func TestInstallUpdateAndUninstallOwnedFiles(t *testing.T) {
 	queryText := string(queryBytes)
 	assertStandardSkillFrontmatter(t, queryBytes, "llm-wiki-query")
 	if !strings.Contains(queryText, "读取 Vault `AGENTS.md`") ||
-		!strings.Contains(queryText, "禁止调用 `inbox list/show`") ||
+		!strings.Contains(queryText, "不读取 `inbox/`") ||
+		!strings.Contains(queryText, "llm-wiki list") ||
 		!strings.Contains(queryText, "llm-wiki show <id>") ||
 		!strings.Contains(queryText, "--wiki <vault-root>") ||
 		strings.Contains(queryText, "\nversion:") || strings.Contains(queryText, "\nmetadata:") {

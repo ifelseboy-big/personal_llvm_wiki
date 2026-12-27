@@ -3,353 +3,125 @@ package app
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"llm-wiki/internal/document"
+	"llm-wiki/internal/templates"
 )
 
-func TestCompleteInboxPromotionKnowledgeCleanWorkflow(t *testing.T) {
+func TestCaptureOrganizePublishQueryWorkflow(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "wiki")
 	runCLI(t, "", "init", root, "--name", "workflow", "--json", "--no-interactive")
-	work := t.TempDir()
-	note := filepath.Join(work, "note.md")
-	if err := os.WriteFile(note, []byte("# Stable IR input\n\nInitial organization for later review.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	added := runCLI(t, "Stable IR decouples compiler components.", "inbox", "add", "-", "--name", "source.md", "--source", "user", "--note-file", note, "--wiki", root, "--json", "--no-interactive")
+	added := runCLI(t, "Stable IR decouples compiler components.", "inbox", "add", "-", "--name", "source.md", "--source", "user", "--wiki", root, "--json", "--no-interactive")
 	inboxID := nestedString(t, added.Data, "items", 0, "id")
-	if status := nestedString(t, added.Data, "items", 0, "status"); status != "pending" {
-		t.Fatalf("add did not create pending inbox: %#v", added.Data)
-	}
-	before := runCLI(t, "", "query", "Stable IR", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, before.Data, "count") != 0 {
+	if before := runCLI(t, "", "query", "Stable IR", "--wiki", root, "--json", "--no-interactive"); nestedFloat(t, before.Data, "count") != 0 {
 		t.Fatalf("query returned Inbox content: %#v", before.Data)
 	}
-	// A user's ordinary edit and rename must remain readable without recalculating metadata.
+	// Ordinary edits and renames of Inbox material need no metadata maintenance.
 	itemPath := filepath.Join(root, nestedString(t, added.Data, "items", 0, "item_path"))
-	itemBytes, err := os.ReadFile(itemPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	itemBytes = bytes.ReplaceAll(itemBytes, []byte("Initial organization for later review."), []byte("User edited this before organizing."))
-	if err := os.WriteFile(itemPath, itemBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	movedPath := filepath.Join(filepath.Dir(itemPath), "renamed.md")
 	if err := os.Rename(itemPath, movedPath); err != nil {
 		t.Fatal(err)
 	}
 	shownInbox := runCLI(t, "", "inbox", "show", inboxID, "--wiki", root, "--json", "--no-interactive")
-	movedRel, err := filepath.Rel(root, movedPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if nestedString(t, shownInbox.Data, "path") != filepath.ToSlash(movedRel) || nestedString(t, shownInbox.Data, "item_hash") != document.HashBytes(itemBytes) {
-		t.Fatalf("edited Inbox snapshot is inconsistent: %#v", shownInbox.Data)
-	}
-	runCLI(t, "", "doctor", "--wiki", root, "--json", "--no-interactive")
-	payloadHash := nestedString(t, shownInbox.Data, "payload_hash")
-	itemHash := nestedString(t, shownInbox.Data, "item_hash")
-	payloadPath := filepath.Join(root, filepath.FromSlash(nestedString(t, shownInbox.Data, "payload_path")))
-	payload, err := os.ReadFile(payloadPath)
-	if err != nil || string(payload) != "Stable IR decouples compiler components." {
-		t.Fatalf("inbox show did not expose the verified original payload: %q %v", payload, err)
+	if nestedString(t, shownInbox.Data, "path") != relPath(t, root, movedPath) {
+		t.Fatalf("moved Inbox note was not found: %#v", shownInbox.Data)
 	}
 
-	knowledgeID := "know_01arz3ndektsv4rrffq69g5faw"
-	draft := filepath.Join(work, "draft.md")
-	draftData := "---\ntype: note\ncategory: development\ntitle: \"Stable IR\"\ndescription: \"Stable IR decouples compiler components\"\nlifecycle: current\ncustom_context: round-trip-extension\n---\n# Stable IR\n\nStable IR decouples compiler frontends and backends while preserving a common contract.\n"
-	if err := os.WriteFile(draft, []byte(draftData), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	manifest := filepath.Join(work, "promotion.json")
-	manifestData := fmt.Sprintf(`{
-  "schema_version": 1,
-  "inboxes": [{"id": %q, "payload_hash": %q, "item_hash": %q, "consume": true}],
-  "targets": [{"operation": "create", "draft_file": "draft.md", "knowledge_id": %q, "inbox_ids": [%q]}]
-}
-`, inboxID, payloadHash, itemHash, knowledgeID, inboxID)
-	if err := os.WriteFile(manifest, []byte(manifestData), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	planned := runCLI(t, "", "promote", "plan", "--manifest", manifest, "--wiki", root, "--json", "--no-interactive")
-	promotionID := nestedString(t, planned.Data, "promotion_id")
-	planHash := nestedString(t, planned.Data, "plan_hash")
-	attachmentPath := nestedString(t, planned.Data, "targets", 0, "attachments", 0, "path")
-	if attachmentPath == "" || !strings.Contains(strings.Join(planned.AffectedFiles, "\n"), ".assets/") {
-		t.Fatalf("plan omitted frozen attachment: %#v", planned)
-	}
-	if nestedString(t, planned.Data, "content_pack", "version") != "2.0.2" || nestedString(t, planned.Data, "content_pack", "policy_hash") == "" {
-		t.Fatalf("plan omitted its frozen content-pack identity: %#v", planned.Data)
-	}
-	diff := runCLI(t, "", "promote", "diff", promotionID, "--wiki", root, "--json", "--no-interactive")
-	if nestedString(t, diff.Data, "plan_hash") != planHash || !bytes.Contains([]byte(nestedString(t, diff.Data, "diff")), []byte("Stable IR")) ||
-		!bytes.Contains([]byte(nestedString(t, diff.Data, "diff")), []byte(attachmentPath)) {
-		t.Fatalf("diff is not bound to plan: %#v", diff.Data)
-	}
-	// Renaming without a content change must not invalidate the approved snapshot.
-	if err := os.Rename(movedPath, filepath.Join(filepath.Dir(movedPath), "renamed-again.md")); err != nil {
-		t.Fatal(err)
-	}
-	apply := runCLI(t, "", "promote", "apply", promotionID, "--approve", planHash, "--wiki", root, "--json", "--no-interactive")
-	if !strings.Contains(strings.Join(apply.AffectedFiles, "\n"), "renamed-again.md") {
-		t.Fatalf("apply reported guessed rather than actual Inbox path: %#v", apply.AffectedFiles)
-	}
-	if nestedString(t, apply.Data, "targets", 0, "knowledge_id") != knowledgeID {
-		t.Fatalf("promotion did not publish target: %#v", apply.Data)
-	}
-	if !strings.Contains(strings.Join(apply.AffectedFiles, "\n"), attachmentPath) || nestedString(t, apply.Data, "targets", 0, "attachments", 0) != attachmentPath {
-		t.Fatalf("promotion did not report its published attachment: %#v", apply)
-	}
-	if nestedString(t, apply.Data, "transaction_state") != "complete" {
-		t.Fatalf("promotion did not report a complete transaction: %#v", apply.Data)
-	}
-	listed := runCLI(t, "", "inbox", "list", "--status", "processed", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, listed.Data, "count") != 1 {
-		t.Fatalf("applied inbox is not processed: %#v", listed.Data)
-	}
-	query := runCLI(t, "", "query", "compiler frontends backends", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, query.Data, "count") < 1 || nestedString(t, query.Data, "evidence", 0, "knowledge_id") != knowledgeID {
-		t.Fatalf("query missed applied Knowledge: %#v", query.Data)
-	}
-	if nestedString(t, query.Data, "evidence", 0, "metadata", "extra", "custom_context") != "round-trip-extension" {
-		t.Fatalf("query lost extension metadata: %#v", query.Data)
-	}
-	show := runCLI(t, "", "show", knowledgeID, "--wiki", root, "--json", "--no-interactive")
-	if nestedString(t, show.Data, "file_hash") == "" || nestedString(t, show.Data, "content_hash") == "" {
-		t.Fatalf("show omitted safe update baselines: %#v", show.Data)
-	}
-	lineageID := nestedString(t, show.Data, "metadata", "lineage", 0, "inbox_id")
-	if lineageID != inboxID {
-		t.Fatalf("Knowledge lineage missing: %#v", show.Data)
-	}
-	if nestedString(t, show.Data, "metadata", "extra", "custom_context") != "round-trip-extension" {
-		t.Fatalf("show lost extension metadata: %#v", show.Data)
-	}
-	preview := runCLI(t, "", "inbox", "clean", inboxID, "--dry-run", "--wiki", root, "--json", "--no-interactive")
-	if len(preview.AffectedFiles) != 1 {
-		t.Fatalf("clean preview is incomplete: %#v", preview)
-	}
-	runCLI(t, "", "inbox", "clean", inboxID, "--yes", "--wiki", root, "--json", "--no-interactive")
-	if err := os.Remove(payloadPath); err != nil {
-		t.Fatal(err)
-	}
-	query = runCLI(t, "", "query", "compiler frontends backends", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, query.Data, "count") < 1 {
-		t.Fatalf("clean broke Knowledge query: %#v", query.Data)
-	}
-	runCLI(t, "", "doctor", "--wiki", root, "--json", "--no-interactive")
-	runCLI(t, "", "index", "rebuild", "--wiki", root, "--json", "--no-interactive")
-	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(attachmentPath)), []byte("changed"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	invalid := runCLIFailure(t, "", "show", knowledgeID, "--wiki", root, "--json", "--no-interactive")
-	if invalid.Error == nil || invalid.Error.Code != "KNOWLEDGE_INVALID" {
-		t.Fatalf("show accepted a changed Knowledge attachment: %#v", invalid)
-	}
-	stale := runCLIFailure(t, "", "query", "compiler frontends backends", "--wiki", root, "--json", "--no-interactive")
-	if stale.Error == nil || stale.Error.Code != "INDEX_STALE" {
-		t.Fatalf("query returned facts from a Knowledge document with a changed attachment: %#v", stale)
-	}
-}
-
-func TestPromotionApprovalAndStaleErrorsAreStable(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "wiki")
-	runCLI(t, "", "init", root, "--name", "conflict", "--json", "--no-interactive")
 	work := t.TempDir()
-	added := runCLI(t, "payload", "inbox", "add", "-", "--name", "input.txt", "--wiki", root, "--json", "--no-interactive")
-	id := nestedString(t, added.Data, "items", 0, "id")
-	payloadHash := nestedString(t, added.Data, "items", 0, "payload_hash")
-	itemHash := nestedString(t, added.Data, "items", 0, "item_hash")
-	if err := os.WriteFile(filepath.Join(work, "draft.md"), []byte("---\ntype: note\ncategory: learning\ntitle: Conflict\ndescription: Complete\nlifecycle: current\n---\n# Conflict\n\nComplete fact.\n"), 0o600); err != nil {
-		t.Fatal(err)
+	draft := filepath.Join(work, "stable-ir.md")
+	writeTestFile(t, draft, "---\ntype: note\ncategory: learning\ntitle: Stable IR\ndescription: Why LLVM keeps a stable IR\nlifecycle: current\naliases: [中间表示]\ninbox_ids: ["+inboxID+"]\n---\n# Stable IR\n\nStable IR decouples compiler components.\n")
+	before := treeSnapshot(t, root)
+	preview := runCLI(t, "", "publish", draft, "--dry-run", "--wiki", root, "--json", "--no-interactive")
+	if !sameTree(before, treeSnapshot(t, root)) || len(preview.AffectedFiles) != 0 {
+		t.Fatal("publish --dry-run wrote files")
 	}
-	manifest := fmt.Sprintf(`{"schema_version":1,"inboxes":[{"id":%q,"payload_hash":%q,"item_hash":%q,"consume":true}],"targets":[{"operation":"create","draft_file":"draft.md","knowledge_id":"know_01arz3ndektsv4rrffq69g5faw","inbox_ids":[%q]}]}`, id, payloadHash, itemHash, id)
-	manifestPath := filepath.Join(work, "promotion.json")
-	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
-		t.Fatal(err)
+	if nestedString(t, preview.Data, "items", 0, "operation") != "create" || !strings.Contains(nestedString(t, preview.Data, "items", 0, "content"), "Stable IR decouples") {
+		t.Fatalf("preview omitted the content to confirm: %#v", preview.Data)
 	}
-	planned := runCLI(t, "", "promote", "plan", "--manifest", manifestPath, "--wiki", root, "--json", "--no-interactive")
-	promotionID := nestedString(t, planned.Data, "promotion_id")
-	missing := runCLIFailure(t, "", "promote", "apply", promotionID, "--wiki", root, "--json", "--no-interactive")
-	if missing.Error == nil || missing.Error.Code != "INVALID_ARGUMENT" {
-		t.Fatalf("missing approval was not rejected as usage: %#v", missing)
+	published := runCLI(t, "", "publish", draft, "--wiki", root, "--json", "--no-interactive")
+	knowledgeID := nestedString(t, published.Data, "items", 0, "knowledge_id")
+	knowledgePath := nestedString(t, published.Data, "items", 0, "path")
+	if nestedFloat(t, published.Data.(map[string]any)["index"], "documents") != 1 || len(published.Warnings) != 0 {
+		t.Fatalf("publish did not update the index cleanly: %#v", published)
 	}
-	wrong := runCLIFailure(t, "", "promote", "apply", promotionID, "--approve", "sha256:0000000000000000000000000000000000000000000000000000000000000000", "--wiki", root, "--json", "--no-interactive")
-	if wrong.Error == nil || wrong.Error.Code != "PROMOTION_APPROVAL_MISMATCH" {
-		t.Fatalf("wrong approval used unstable code: %#v", wrong)
+	if processed := runCLI(t, "", "inbox", "list", "--status", "processed", "--wiki", root, "--json", "--no-interactive"); nestedFloat(t, processed.Data, "count") != 1 {
+		t.Fatalf("source Inbox was not marked processed: %#v", processed.Data)
 	}
-	itemPath := filepath.Join(root, nestedString(t, added.Data, "items", 0, "item_path"))
-	b, err := os.ReadFile(itemPath)
+
+	for _, question := range []string{"Stable IR", "中间表示"} {
+		query := runCLI(t, "", "query", question, "--wiki", root, "--json", "--no-interactive")
+		if nestedFloat(t, query.Data, "count") < 1 || nestedString(t, query.Data, "evidence", 0, "knowledge_id") != knowledgeID ||
+			nestedString(t, query.Data, "evidence", 0, "lifecycle", "value") != "current" {
+			t.Fatalf("query %q missed published knowledge: %#v", question, query.Data)
+		}
+	}
+	listed := runCLI(t, "", "list", "--wiki", root, "--json", "--no-interactive")
+	if nestedFloat(t, listed.Data, "count") != 1 || nestedString(t, listed.Data, "items", 0, "properties", "description") != "Why LLVM keeps a stable IR" {
+		t.Fatalf("list is not a usable catalog: %#v", listed.Data)
+	}
+	shown := runCLI(t, "", "show", knowledgeID, "--wiki", root, "--json", "--no-interactive")
+	if nestedString(t, shown.Data, "path") != knowledgePath || !strings.Contains(nestedString(t, shown.Data, "body"), "decouples") {
+		t.Fatalf("show did not return the Markdown: %#v", shown.Data)
+	}
+
+	// A human edit is picked up by the next query without any index command.
+	absolute := filepath.Join(root, filepath.FromSlash(knowledgePath))
+	data, err := os.ReadFile(absolute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(itemPath, append(b, []byte("\n")...), 0o600); err != nil {
-		t.Fatal(err)
+	writeTestFile(t, absolute, strings.Replace(string(data), "decouples compiler components.", "decouples compiler components. HandEditNeedle", 1))
+	bumpMtime(t, absolute)
+	if query := runCLI(t, "", "query", "HandEditNeedle", "--wiki", root, "--json", "--no-interactive"); nestedFloat(t, query.Data, "count") != 1 {
+		t.Fatalf("hand edit was not visible to query: %#v", query.Data)
 	}
-	stale := runCLIFailure(t, "", "promote", "apply", promotionID, "--approve", nestedString(t, planned.Data, "plan_hash"), "--wiki", root, "--json", "--no-interactive")
-	if stale.Error == nil || stale.Error.Code != "PROMOTION_STALE" {
-		t.Fatalf("drift used unstable code: %#v", stale)
+
+	update := filepath.Join(work, "update.md")
+	writeTestFile(t, update, strings.Replace(string(data), "decouples compiler components.", "decouples front ends from back ends.", 1))
+	updatePreview := runCLI(t, "", "publish", update, "--dry-run", "--wiki", root, "--json", "--no-interactive")
+	if diff := nestedString(t, updatePreview.Data, "items", 0, "diff"); !strings.Contains(diff, "+Stable IR decouples front ends from back ends.") {
+		t.Fatalf("update preview omitted the diff: %s", diff)
+	}
+	updated := runCLI(t, "", "publish", update, "--wiki", root, "--json", "--no-interactive")
+	history := nestedString(t, updated.Data, "items", 0, "history")
+	if previous, err := os.ReadFile(filepath.Join(root, history)); err != nil || !strings.Contains(string(previous), "HandEditNeedle") {
+		t.Fatalf("history does not keep the hand-edited version: %v", err)
+	}
+
+	runCLI(t, "", "inbox", "clean", "--processed", "--yes", "--wiki", root, "--json", "--no-interactive")
+	if _, err := os.Stat(absolute); err != nil {
+		t.Fatalf("cleaning Inbox affected knowledge: %v", err)
+	}
+	doctor := runCLI(t, "", "doctor", "--wiki", root, "--json", "--no-interactive")
+	if healthy, _ := doctor.Data.(map[string]any)["healthy"].(bool); !healthy {
+		t.Fatalf("doctor is unhealthy after a normal workflow: %#v", doctor.Data)
 	}
 }
 
-func TestAttachmentFreeHistoricalPromotionCanBeRetiredWithoutChangingInbox(t *testing.T) {
+func TestPublishRejectionIsStableAndWritesNothing(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "wiki")
-	runCLI(t, "", "init", root, "--name", "historical-plan", "--json", "--no-interactive")
-	added := runCLI(t, "original source", "inbox", "add", "-", "--name", "source.txt", "--wiki", root, "--json", "--no-interactive")
-	inputID := nestedString(t, added.Data, "items", 0, "id")
-	work := t.TempDir()
-	if err := os.WriteFile(filepath.Join(work, "draft.md"), []byte("---\ntype: note\ncategory: learning\ntitle: Historical plan\ndescription: Example\nlifecycle: current\n---\n# Historical plan\n\nExample fact.\n"), 0o600); err != nil {
-		t.Fatal(err)
+	runCLI(t, "", "init", root, "--json", "--no-interactive")
+	draft := filepath.Join(t.TempDir(), "draft.md")
+	writeTestFile(t, draft, "---\ntitle: No type\n---\n# No type\n")
+	before := treeSnapshot(t, root)
+	failed := runCLIFailure(t, "", "publish", draft, "--wiki", root, "--json", "--no-interactive")
+	if failed.Error == nil || failed.Error.Code != "PUBLISH_DRAFT_INVALID" {
+		t.Fatalf("unexpected rejection: %#v", failed)
 	}
-	manifest := fmt.Sprintf(`{"schema_version":1,"inboxes":[{"id":%q,"payload_hash":%q,"item_hash":%q,"consume":true}],"targets":[{"operation":"create","draft_file":"draft.md","inbox_ids":[%q]}]}`,
-		inputID, nestedString(t, added.Data, "items", 0, "payload_hash"), nestedString(t, added.Data, "items", 0, "item_hash"), inputID)
-	manifestPath := filepath.Join(work, "promotion.json")
-	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	planned := runCLI(t, "", "promote", "plan", "--manifest", manifestPath, "--wiki", root, "--json", "--no-interactive")
-	promotionID := nestedString(t, planned.Data, "promotion_id")
-	promotionDir := filepath.Join(root, ".llm-wiki", "promotions", promotionID)
-	planPath := filepath.Join(promotionDir, "plan.json")
-	planBytes, err := os.ReadFile(planPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan map[string]any
-	if err := json.Unmarshal(planBytes, &plan); err != nil {
-		t.Fatal(err)
-	}
-	delete(plan["targets"].([]any)[0].(map[string]any), "attachments")
-	planBytes, err = json.Marshal(plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(planPath, planBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	statePath := filepath.Join(promotionDir, "state.json")
-	stateBytes, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var state map[string]any
-	if err := json.Unmarshal(stateBytes, &state); err != nil {
-		t.Fatal(err)
-	}
-	state["plan_hash"] = document.HashBytes(planBytes)
-	stateBytes, err = json.Marshal(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(statePath, stateBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	listedBefore := runCLI(t, "", "inbox", "list", "--status", "pending", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, listedBefore.Data, "count") != 1 || nestedString(t, listedBefore.Data, "items", 0, "id") != inputID {
-		t.Fatalf("attachment-free promotion blocked Inbox: %#v", listedBefore)
-	}
-	beforeStatus := runCLI(t, "", "status", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, beforeStatus.Data, "active_promotions") != 1 || len(beforeStatus.Warnings) != 0 {
-		t.Fatalf("attachment-free promotion blocked status: %#v", beforeStatus)
-	}
-	if diff := runCLI(t, "", "promote", "diff", promotionID, "--wiki", root, "--json", "--no-interactive"); nestedString(t, diff.Data, "plan_hash") != state["plan_hash"] {
-		t.Fatalf("attachment-free promotion cannot be reviewed: %#v", diff)
-	}
-	runCLI(t, "", "promote", "reject", promotionID, "--dry-run", "--wiki", root, "--json", "--no-interactive")
-	afterPreview, err := os.ReadFile(statePath)
-	if err != nil || !bytes.Equal(stateBytes, afterPreview) {
-		t.Fatalf("reject preview changed promotion state: %v", err)
-	}
-	runCLI(t, "", "promote", "reject", promotionID, "--reason", "replan", "--wiki", root, "--json", "--no-interactive")
-	listed := runCLI(t, "", "inbox", "list", "--status", "pending", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, listed.Data, "count") != 1 || nestedString(t, listed.Data, "items", 0, "id") != inputID {
-		t.Fatalf("retiring old plan changed Inbox: %#v", listed.Data)
-	}
-	status := runCLI(t, "", "status", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, status.Data, "active_promotions") != 0 || len(status.Warnings) != 0 {
-		t.Fatalf("retired plan still blocks status: %#v", status)
+	if !sameTree(before, treeSnapshot(t, root)) {
+		t.Fatal("rejected publish wrote files")
 	}
 }
 
-func TestProposedKnowledgeIDEnablesAtomicReciprocalPromotion(t *testing.T) {
+func TestIndexFailureAfterPublishIsOnlyAWarning(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "wiki")
-	runCLI(t, "", "init", root, "--name", "reciprocal", "--json", "--no-interactive")
-	work := t.TempDir()
-	originalID := "know_01arz3ndektsv4rrffq69g5faw"
-
-	first := runCLI(t, "original evidence", "inbox", "add", "-", "--name", "original.txt", "--wiki", root, "--json", "--no-interactive")
-	firstID := nestedString(t, first.Data, "items", 0, "id")
-	firstDraft := filepath.Join(work, "original.md")
-	if err := os.WriteFile(firstDraft, []byte("---\ntype: note\ncategory: learning\ntitle: Original\ndescription: Original concept\nlifecycle: current\nrelated: []\nsupersedes: []\nsuperseded_by: []\n---\n# Original\n\nOriginal verified fact.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	firstManifest := filepath.Join(work, "first.json")
-	firstManifestData := fmt.Sprintf(`{"schema_version":1,"inboxes":[{"id":%q,"payload_hash":%q,"item_hash":%q,"consume":true}],"targets":[{"operation":"create","draft_file":"original.md","knowledge_id":%q,"inbox_ids":[%q]}]}`,
-		firstID, nestedString(t, first.Data, "items", 0, "payload_hash"), nestedString(t, first.Data, "items", 0, "item_hash"), originalID, firstID)
-	if err := os.WriteFile(firstManifest, []byte(firstManifestData), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	firstPlan := runCLI(t, "", "promote", "plan", "--manifest", firstManifest, "--wiki", root, "--json", "--no-interactive")
-	runCLI(t, "", "promote", "apply", nestedString(t, firstPlan.Data, "promotion_id"), "--approve", nestedString(t, firstPlan.Data, "plan_hash"), "--wiki", root, "--json", "--no-interactive")
-
-	maintenance := runCLI(t, "replacement evidence", "inbox", "add", "-", "--name", "replacement.txt", "--wiki", root, "--json", "--no-interactive")
-	maintenanceID := nestedString(t, maintenance.Data, "items", 0, "id")
-	maintenanceShow := runCLI(t, "", "inbox", "show", maintenanceID, "--wiki", root, "--json", "--no-interactive")
-	originalShow := runCLI(t, "", "show", originalID, "--wiki", root, "--json", "--no-interactive")
-
-	newDraft := filepath.Join(work, "replacement.md")
-	createdDraft := runCLI(t, "", "template", "create", "note", "--title", "Replacement", "--output", newDraft,
-		"--set", "category=learning", "--set", "description=Replacement concept", "--wiki", root, "--json", "--no-interactive")
-	newID := nestedString(t, createdDraft.Data, "proposed_knowledge_id")
-	if err := os.WriteFile(newDraft, []byte(fmt.Sprintf("---\ntype: note\ncategory: learning\ntitle: Replacement\ndescription: Replacement concept\nlifecycle: current\nrelated: []\nsupersedes: [%s]\nsuperseded_by: []\n---\n# Replacement\n\nReplacement verified fact.\n", originalID)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	updateDraft := filepath.Join(work, "original-update.md")
-	if err := os.WriteFile(updateDraft, []byte(fmt.Sprintf("---\ntype: note\ncategory: learning\ntitle: Original\ndescription: Original concept\nlifecycle: superseded\nrelated: []\nsupersedes: []\nsuperseded_by: [%s]\n---\n# Original\n\nOriginal verified fact, retained as superseded history.\n", newID)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	manifestPath := filepath.Join(work, "maintenance.json")
-	manifestData := fmt.Sprintf(`{"schema_version":1,"inboxes":[{"id":%q,"payload_hash":%q,"item_hash":%q,"consume":true}],"targets":[{"operation":"create","draft_file":"replacement.md","knowledge_id":%q,"inbox_ids":[%q]},{"operation":"update","draft_file":"original-update.md","knowledge_id":%q,"base_content_hash":%q,"base_file_hash":%q,"inbox_ids":[%q]}]}`,
-		maintenanceID, nestedString(t, maintenanceShow.Data, "payload_hash"), nestedString(t, maintenanceShow.Data, "item_hash"),
-		newID, maintenanceID, originalID, nestedString(t, originalShow.Data, "content_hash"), nestedString(t, originalShow.Data, "file_hash"), maintenanceID)
-	if err := os.WriteFile(manifestPath, []byte(manifestData), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	planned := runCLI(t, "", "promote", "plan", "--manifest", manifestPath, "--wiki", root, "--json", "--no-interactive")
-	applied := runCLI(t, "", "promote", "apply", nestedString(t, planned.Data, "promotion_id"), "--approve", nestedString(t, planned.Data, "plan_hash"), "--wiki", root, "--json", "--no-interactive")
-	if nestedString(t, applied.Data, "transaction_state") != "complete" {
-		t.Fatalf("reciprocal promotion did not complete: %#v", applied.Data)
-	}
-	updatedOriginal := runCLI(t, "", "show", originalID, "--wiki", root, "--json", "--no-interactive")
-	publishedReplacement := runCLI(t, "", "show", newID, "--wiki", root, "--json", "--no-interactive")
-	if nestedString(t, updatedOriginal.Data, "metadata", "extra", "superseded_by", 0) != newID ||
-		nestedString(t, publishedReplacement.Data, "metadata", "extra", "supersedes", 0) != originalID {
-		t.Fatalf("reciprocal relation was not atomically published: original=%#v replacement=%#v", updatedOriginal.Data, publishedReplacement.Data)
-	}
-}
-
-func TestIndexFailureAfterPromotionReturnsWarningAndRecovers(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "wiki")
-	runCLI(t, "", "init", root, "--name", "index-failure", "--json", "--no-interactive")
-	work := t.TempDir()
-	added := runCLI(t, "payload", "inbox", "add", "-", "--name", "input.txt", "--wiki", root, "--json", "--no-interactive")
-	id := nestedString(t, added.Data, "items", 0, "id")
-	payloadHash := nestedString(t, added.Data, "items", 0, "payload_hash")
-	itemHash := nestedString(t, added.Data, "items", 0, "item_hash")
-	if err := os.WriteFile(filepath.Join(work, "draft.md"), []byte("---\ntype: note\ncategory: learning\ntitle: Recoverable\ndescription: Complete knowledge\nlifecycle: current\n---\n# Recoverable\n\nCommitted before index recovery.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	manifest := fmt.Sprintf(`{"schema_version":1,"inboxes":[{"id":%q,"payload_hash":%q,"item_hash":%q,"consume":true}],"targets":[{"operation":"create","draft_file":"draft.md","knowledge_id":"know_01arz3ndektsv4rrffq69g5faw","inbox_ids":[%q]}]}`, id, payloadHash, itemHash, id)
-	manifestPath := filepath.Join(work, "promotion.json")
-	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	planned := runCLI(t, "", "promote", "plan", "--manifest", manifestPath, "--wiki", root, "--json", "--no-interactive")
+	runCLI(t, "", "init", root, "--json", "--no-interactive")
+	draft := filepath.Join(t.TempDir(), "draft.md")
+	writeTestFile(t, draft, "---\ntype: note\ncategory: learning\ntitle: Recoverable\ndescription: Complete knowledge\nlifecycle: current\n---\n# Recoverable\n\nRecoverableNeedle.\n")
 	indexPath := filepath.Join(root, ".llm-wiki", "index.sqlite")
 	if err := os.Remove(indexPath); err != nil {
 		t.Fatal(err)
@@ -357,22 +129,120 @@ func TestIndexFailureAfterPromotionReturnsWarningAndRecovers(t *testing.T) {
 	if err := os.Mkdir(indexPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	applied := runCLI(t, "", "promote", "apply", nestedString(t, planned.Data, "promotion_id"), "--approve", nestedString(t, planned.Data, "plan_hash"), "--wiki", root, "--json", "--no-interactive")
-	if len(applied.Warnings) != 1 || nestedString(t, applied.Data, "targets", 0, "knowledge_id") == "" || nestedString(t, applied.Data, "transaction_state") != "files_committed" {
-		t.Fatalf("index failure did not preserve promotion result and warning: %#v", applied)
+	published := runCLI(t, "", "publish", draft, "--wiki", root, "--json", "--no-interactive")
+	if len(published.Warnings) != 1 || !strings.Contains(published.Warnings[0], "index was not updated") {
+		t.Fatalf("index failure was not reported as a warning: %#v", published)
 	}
-	processed := runCLI(t, "", "inbox", "list", "--status", "processed", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, processed.Data, "count") != 1 {
-		t.Fatalf("inbox was not committed before index failure: %#v", processed.Data)
+	if _, err := os.Stat(filepath.Join(root, nestedString(t, published.Data, "items", 0, "path"))); err != nil {
+		t.Fatalf("knowledge was not written: %v", err)
 	}
 	if err := os.Remove(indexPath); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "", "index", "update", "--wiki", root, "--json", "--no-interactive")
-	query := runCLI(t, "", "query", "Committed recovery", "--wiki", root, "--json", "--no-interactive")
-	if nestedFloat(t, query.Data, "count") < 1 {
-		t.Fatalf("maintenance did not recover the committed promotion: %#v", query.Data)
+	if query := runCLI(t, "", "query", "RecoverableNeedle", "--wiki", root, "--json", "--no-interactive"); nestedFloat(t, query.Data, "count") != 1 {
+		t.Fatalf("query did not rebuild the missing index: %#v", query.Data)
 	}
+}
+
+func TestDoctorSeparatesErrorsFromWarnings(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "wiki")
+	runCLI(t, "", "init", root, "--json", "--no-interactive")
+	loose := filepath.Join(root, "knowledge", "loose.md")
+	writeTestFile(t, loose, "---\nid: know_01arz3ndektsv4rrffq69g5faw\ntype: scratch\ntitle: Loose\n---\nNo heading, no category.\n")
+	doctor := runCLI(t, "", "doctor", "--wiki", root, "--json", "--no-interactive")
+	if len(doctor.Warnings) == 0 || !strings.Contains(strings.Join(doctor.Warnings, "\n"), "knowledge/loose.md") {
+		t.Fatalf("content-pack problems were not reported as warnings: %#v", doctor)
+	}
+	writeTestFile(t, filepath.Join(root, "knowledge", "broken.md"), "---\ntitle: [unterminated\n---\n")
+	failed := runCLIFailure(t, "", "doctor", "--wiki", root, "--json", "--no-interactive")
+	if failed.Error == nil || failed.Error.Code != "DOCTOR_CHECK_FAILED" {
+		t.Fatalf("unreadable knowledge did not fail doctor: %#v", failed)
+	}
+	// Reading keeps working for every other document.
+	if query := runCLI(t, "", "query", "Loose", "--wiki", root, "--json", "--no-interactive"); nestedFloat(t, query.Data, "count") != 1 || len(query.Warnings) != 1 {
+		t.Fatalf("one broken file blocked reading: %#v", query)
+	}
+}
+
+func TestContentPackVersionDifferenceIsAWarning(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "wiki")
+	runCLI(t, "", "init", root, "--json", "--no-interactive")
+	configPath := filepath.Join(root, "llm-wiki.toml")
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := templates.LoadManifest("personal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := strings.NewReplacer("'"+manifest.Version+"'", "'0.0.1'", `"`+manifest.Version+`"`, `"0.0.1"`).Replace(string(data))
+	if older == string(data) {
+		t.Fatal("template version not found in llm-wiki.toml")
+	}
+	writeTestFile(t, configPath, older)
+	status := runCLI(t, "", "status", "--wiki", root, "--json", "--no-interactive")
+	if !strings.Contains(strings.Join(status.Warnings, "\n"), "template upgrade") {
+		t.Fatalf("version difference was not reported: %#v", status.Warnings)
+	}
+	runCLI(t, "", "query", "anything", "--wiki", root, "--json", "--no-interactive")
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func bumpMtime(t *testing.T, path string) {
+	t.Helper()
+	later := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func relPath(t *testing.T, root, path string) string {
+	t.Helper()
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.ToSlash(rel)
+}
+
+func treeSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel := relPath(t, root, path)
+		if entry.IsDir() || strings.HasPrefix(rel, ".llm-wiki/locks/") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		files[rel] = string(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func sameTree(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if b[key] != value {
+			return false
+		}
+	}
+	return true
 }
 
 func runCLI(t *testing.T, stdin string, args ...string) Response {
@@ -465,8 +335,9 @@ func TestSelfContainedInboxJSONSnapshotAndPendingCleanup(t *testing.T) {
 	}
 	shown := runCLI(t, "", "inbox", "show", id, "--wiki", root, "--json", "--no-interactive")
 	path := nestedString(t, shown.Data, "path")
-	if path != nestedString(t, shown.Data, "payload_path") || nestedString(t, shown.Data, "payload_hash") != document.HashBytes([]byte("raw text")) || nestedFloat(t, shown.Data.(map[string]any)["metadata"], "schema_version") != float64(document.CurrentSchema) {
-		t.Fatalf("bad current Inbox snapshot protocol: %#v", shown.Data)
+	metadata, _ := shown.Data.(map[string]any)["metadata"].(map[string]any)
+	if _, hasVersion := metadata["schema_version"]; path != nestedString(t, shown.Data, "payload_path") || hasVersion || nestedString(t, shown.Data, "body") != "raw text" {
+		t.Fatalf("bad Inbox show protocol: %#v", shown.Data)
 	}
 	before, err := os.ReadFile(filepath.Join(root, path))
 	if err != nil {

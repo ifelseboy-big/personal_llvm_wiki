@@ -1,38 +1,43 @@
 # llm-wiki 技术设计
 
-## 1. 目标与事实边界
+## 1. 目标与边界
 
-llm-wiki 是单进程、本地文件优先、内容无关的知识库安全内核。Vault Agent 负责理解内容和选择语义，人负责批准，CLI 负责确定性、安全性与声明式策略执行。
+llm-wiki 是本地优先的个人知识库工具：AI 负责整理，人负责确认。它只追求两件事：资料保存好；AI 读得懂、找得到。CLI 不调用模型，只负责安全写入、检索和格式提示。
 
-| 层 | 属性 | 写入边界 |
+唯一的硬规则：**进入 `knowledge/` 的内容必须经过人确认**。AI 先用 `publish --dry-run` 生成预览，人明确确认后才执行 `publish`。人可以直接编辑 `knowledge/` 中的文件，人的编辑本身视为已审核。除此之外，格式、字段和关系规则只产生 warning，不阻止读写。
+
+| 层 | 属性 | 写入方式 |
 | --- | --- | --- |
-| `inbox/` | 可自由整理的临时材料 | 用户或获授权 Agent 可直接整理；CLI 采集/清理由 `internal/inbox` 执行 |
-| `knowledge/` | 唯一可信事实源 | `internal/promote` 的 apply |
-| `.llm-wiki/promotions/` | 冻结审阅与状态 | `internal/promote` |
-| `.llm-wiki/index.sqlite` | 可重建 Knowledge 候选缓存 | `internal/index` |
-| 内容包受管文件 | 策略、模板、Workflow 与说明 | `internal/templates` |
+| `inbox/` | 临时材料，先保存再整理 | `inbox add/clean`，或人与获授权 Agent 直接编辑 |
+| `knowledge/` | 已确认的知识，唯一事实源 | 经人确认的 `publish`；人可直接编辑 |
+| `.llm-wiki/history/` | knowledge 被覆盖前的旧版本 | `publish` |
+| `.llm-wiki/index.sqlite` | 可删除重建的检索索引 | `internal/index`；读取时发现过期自动刷新 |
+| 内容包受管文件 | 分类、类型、模板、规则与 Workflow | `template` 安装与升级 |
 
-Knowledge 必须自包含。lineage 是历史元数据，不是对 Inbox 的运行时外键。删除 Inbox 不改变 Knowledge 健康性。Agent 禁止直接创建、修改或移动 `knowledge/`；语义判断不能绕过 Promotion。
+Knowledge 必须自包含：引用的附件随文档复制，清理 Inbox 不影响已发布内容。Obsidian 等编辑器只是可选的查看和编辑工具，不是运行依赖。
 
-Obsidian、Bases、Properties 与 wikilink 都是可选展示增强。CLI 不调用 Obsidian URI、插件 API、文件监听或可执行文件。
+CLI 无法验证调用者是不是人。人工确认由 Vault 的 Workflow 和 Skill 约束 AI 执行；AI 客户端自身的命令权限确认是第二层保障。
 
 ## 2. 分层与包边界
 
-系统分为三层：
+1. Core：安全写入、Inbox、发布、检索索引和内容包规则评估。
+2. Vault 内容包：分类、类型、字段规则、模板、Agent 路由与 Workflow。
+3. Skills：Codex 与 Claude Code 的 Add/Query 入口，路由到 Vault Workflow 并调用 CLI。
 
-1. Core：文件安全、Schema、Promotion、事务、哈希、索引、证据回读和通用声明式策略执行。
-2. Vault content pack：机器清单、分类、类型、字段规则、模板、Agent 路由与 Workflow。
-3. Skills：Codex 与 Claude Code 的 Add/Query 普通入口，路由到 Vault 契约并调用 CLI。
+包依赖白名单与第三方依赖归属见仓库根 `AGENTS.md` 第 4 节，由架构测试强制。要点：只有 `internal/index` 与 `internal/sqlite3simple` 依赖 SQLite；业务包不依赖 `internal/app`；错误码、退出码、Cobra 和 stdout/stderr 映射只在 app 层。
 
-包依赖白名单与第三方依赖归属见仓库根 `AGENTS.md` 第 4 节，由架构测试强制。要点：只有 `internal/index` 与 `internal/sqlite3simple` 依赖 SQLite；业务包不依赖 `internal/app`；稳定错误码、退出码、Cobra 和 stdout/stderr 映射只在 app 层。
+Go Core 不得出现内容包中的 category、type、模板名、类型字段或状态值枚举；这些语义只来自 `content-pack.json`。
 
-Go Core 不得出现内容包中的 category、type、模板名、类型字段或状态值枚举。内置内容包可以通过 `embed.FS` 分发，但只能由通用 template manifest 和内容包策略发现。
+## 3. 格式与版本
 
-## 3. 契约边界
+- `llm-wiki.toml` 实例配置与用户注册表由 CLI 独占生成；schema_version 不匹配时明确报错，不做迁移。
+- CLI 响应 JSON 与 Inbox batch manifest 带 schema_version，供 AI 稳定解析。
+- 内容包版本与实例记录不一致时只提示运行 `template upgrade`，不阻止任何命令。
+- Knowledge 与 Inbox 的 frontmatter 不带格式版本，也不保存内容哈希；按字段读取，未知字段原样保留。
 
-各机器协议的当前版本只由对应 Schema、实现常量和内容包 manifest 定义，文档不复制数值形成第二事实源。不匹配的 instance、Knowledge frontmatter、内容包策略、governance、template、Skill 安装清单或索引快照直接拒绝或按其可重建属性重建，不猜测字段、不静默转换、不提供迁移读取分支。Inbox 是可编辑输入，不按版本字段拒绝材料，不需要迁移后才能发布。内容包升级只通过 `template upgrade` 三方比较显式完成，版本不匹配的实例在升级完成前不能发布、索引或返回事实。
+各协议的当前版本只由对应 Schema 与代码常量定义，文档不复制数值。
 
-## 4. Vault 布局与内容包发现
+## 4. Vault 布局与内容包
 
 ```text
 <vault>/
@@ -41,59 +46,49 @@ Go Core 不得出现内容包中的 category、type、模板名、类型字段�
   AGENTS.md
   LLM-WIKI.md
   workflows/
-    capture.md
-    organize.md
-    publish.md
-    maintain.md
-    query.md
+  templates/
+  rules/
+  views/
   inbox/
     YYYY-MM-DD-初步功能名称/
       index.md
       docs/<original-stem>.md
-      attachments/<original>  # only when needed
-  knowledge/<type>/<slug>--<knowledge-id>.md
-  knowledge/<type>/<slug>--<knowledge-id>.assets/<inbox-id>/<original>  # only when needed
-  templates/
-  rules/
-  views/
+      attachments/<original>                                      # 仅在需要时
+  knowledge/
+    <type>/<slug>--<knowledge-id>.md
+    <type>/<slug>--<knowledge-id>.assets/<inbox-id>/<original>   # 仅在需要时
   .llm-wiki/
-    promotions/<promotion-id>/
-      plan.json
-      state.json
-      diff.patch
-      files/<knowledge-id>.md
-    transactions/<operation-id>/
+    history/<knowledge-id>/<timestamp>.md
     locks/
     template-state.json
     template-base/<version>/
     index.sqlite
 ```
 
-`llm-wiki.toml` 的 `template.name`、`template.version` 和 `template.content_pack` 绑定已安装包。内嵌 `template.toml` 是分发清单，声明包版本、机器策略文件和全部受管文件；Core 不根据 name 选择行为。
+`llm-wiki.toml` 的 `template.name`、`template.version`、`template.content_pack` 记录已安装的内容包。内嵌 `template.toml` 声明包版本、机器策略文件和全部受管文件；Core 不根据包名选择行为。
 
-`content-pack.json` 是 category、type、类型字段、模板映射、关系、生命周期检索语义和 Workflow 路由的唯一机器权威来源。其契约为 `schemas/content-pack.schema.json`：
+`content-pack.json` 遵守 `schemas/content-pack.schema.json`，声明：
 
-- `schema_version`、`name`、`version`、`governance_version` 与实例和安装清单严格相等；
-- `categories` 声明领域，`types` 声明文档结构，两者正交；
-- 公共 `knowledge.fields` 与每个 type 的 `fields` 使用通用 `string`、`string_list`、`enum`、`date`、`boolean`、`integer` 规则，并可声明单字段等值条件 `required_when`；
-- `relations` 声明稳定 ID 列表属性、可选 reciprocal 属性，并可指定唯一的 `default_for_create` 关系供 `template create --related` 使用；
-- `lifecycle` 可声明字段、inactive/disputed 值和日期字段；默认召回只使用这些声明，不认识具体状态名；
-- `quality` 声明 H1/title、模板变量、prompt 和脚注完整性检查；
-- `workflows` 和 type `template` 路径必须指向包的受管普通文件。
+- `categories` 领域与 `types` 文档结构，两者正交；
+- 公共字段与类型字段规则：`string`、`string_list`、`enum`、`date`、`boolean`、`integer`，以及单字段等值条件 `required_when`；
+- `relations` 稳定 ID 关系字段与可选 reciprocal；
+- `lifecycle` 失效、争议与有效期字段，供检索过滤；
+- `quality` 写作检查项；
+- `workflows` 路由与 type 到模板的映射。
 
-加载策略时必须校验 root containment、逐组件 symlink、普通文件、单 hardlink、大小、严格 JSON、重复名、交叉引用和版本绑定。Markdown 说明只引用机器策略，不复制 category/type/字段枚举形成第二事实源。模板中的 type/category 占位与策略映射由模板测试验证。
+加载内容包时校验 JSON 结构、路径安全和交叉引用。这是 CLI 能够工作的前提，失败时报错。Markdown 规则只解释如何使用该文件，不复制分类、类型或字段枚举。
 
 ## 5. Inbox
 
 ### 5.1 数据模型
 
-Inbox 是可变工作区，不是事实。新增主题目录按 `YYYY-MM-DD-初步功能名称` 命名；日期来自采集时间，名称优先使用显式 title、正文一级标题、原文件名。批量采集中相同 title 的输入共用目录，不同 title 分开；再次添加同名主题或文档重名时追加人可读序号。主题根部生成普通 Markdown `index.md`，记录本次添加的简述及文档、附件链接；索引不含受管 ID，不作为登记笔记扫描。登记笔记放在主题目录的 `docs/`，附件按需放在并列的 `attachments/`。预览与实际写入复用相同目标解析，不覆盖已有文件。读取不要求固定目录或文件名，创建后的改名与 Inbox 内移动不构成漂移。
+Inbox 是可变工作区，不是事实。新增主题目录按 `YYYY-MM-DD-初步功能名称` 命名；日期来自采集时间，名称优先使用显式 title、正文一级标题、原文件名。批量采集中相同 title 的输入共用目录，不同 title 分开；再次添加同名主题或文档重名时追加人可读序号。主题根部生成普通 Markdown `index.md`，记录本次添加的简述及文档、附件链接；索引不含受管 ID，不作为登记笔记扫描。登记笔记放在主题目录的 `docs/`，附件按需放在并列的 `attachments/`。预览与实际写入复用相同目标解析，不覆盖已有文件。读取不要求固定目录或文件名，创建后的改名与 Inbox 内移动不影响身份。
 
-新笔记 frontmatter 保存 schema_version、稳定 `inbox_` ID、title、source、captured_at、media_type、original_name、可选 payload 与 pending/processed 状态。processed 包含 processed_at 和关联 Knowledge ID。Inbox 不校验 schema_version 是否为当前值；已有正文 hash、payload hash/bytes 仅作为历史属性原样保留，不与当前内容比较，新笔记不生成这些字段。用户属性往返保留。Knowledge frontmatter 的严格版本和哈希契约不变。
+笔记 frontmatter 保存稳定 `inbox_` ID、title、source、captured_at、media_type、original_name、可选 payload 与 pending/processed 状态；processed 另含 processed_at 与关联 Knowledge ID。用户属性往返保留。旧笔记中的 schema_version、正文与附件哈希等字段原样保留，不参与任何判断。
 
-文本输入默认完整保存为规范化 Markdown 正文，原文中的 frontmatter 也作为输入内容保留，不要求原文符合任何元数据 Schema；显式 note_file 的用户 frontmatter 属性并入笔记。二进制输入或显式提供 note 的输入按原始字节复制到所属主题的 `attachments/`，没有附件时不创建该目录。payload 统一相对笔记所在目录，可使用 `..` 指向同级附件目录，但规范化后必须位于 Inbox 内；相对位置变化时须更新引用。各级 attachments 与 payload 目录只保存原始材料，不作为 Inbox 笔记扫描。已有 `YYYY/MM/<id>/item.md` 与 `payload/` 使用相同解析逻辑直接发布，不要求转换布局或重写元数据。
+文本输入默认完整保存为规范化 Markdown 正文，原文中的 frontmatter 也作为输入内容保留；显式 note_file 的用户 frontmatter 属性并入笔记。二进制输入或显式提供 note 的输入按原始字节复制到所属主题的 `attachments/`，没有附件时不创建该目录。payload 相对笔记所在目录，可使用 `..` 指向同级附件目录，但规范化后必须位于 Inbox 内；相对位置变化时须更新引用。各级 attachments 与 payload 目录只保存原始材料，不作为笔记扫描。已有 `YYYY/MM/<id>/item.md` 与 `payload/` 使用相同解析逻辑。
 
-用户与获授权 Agent 可直接编辑正文、标题、用户属性和附件，改名、移动或删除材料。稳定 ID、Schema 与发布状态仍由 CLI 生成。未登记的普通文件可留在 Inbox；使用 add 登记后才参与基于 ID 的发布，不从路径或内容猜测身份。
+用户与获授权 Agent 可直接编辑正文、标题、用户属性和附件，改名、移动或删除材料。稳定 ID 与 pending/processed 状态由 CLI 生成。未登记的普通文件可留在 Inbox；使用 add 登记后才能作为发布来源，不从路径或内容猜测身份。
 
 ### 5.2 Add
 
@@ -101,115 +96,103 @@ Inbox 是可变工作区，不是事实。新增主题目录按 `YYYY-MM-DD-初�
 
 目录批量输入通过 batch manifest，每项 input 可带可选 note、summary 和元数据。全部输入先校验重复、类型、大小、敏感文件、symlink/hardlink，再在同一文件系统暂存完整文件。逐文件以不可覆盖的安装操作提交；任一失败回滚本次新增文件与空目录，不删相邻文件。同一批次按 title 归入主题目录，每个主题只生成一份索引。
 
-dry-run 复用相同规划和校验，但不创建锁、目录或事务。
+dry-run 复用相同规划和校验，但不创建锁或目录。
 
 ### 5.3 List、Show 与 Clean
 
-List 根据 Markdown frontmatter 的显式身份识别登记笔记，允许 Inbox 内除附件目录外的任意位置，重复 ID 必须报错，版本字段不作准入门槛。普通未登记文件不构成损坏。Show 从同次读取的笔记字节获取正文与完整 item hash，按安全路径读取附件并计算当前 payload hash，不与采集时的值比较、不写回文件。没有附件时 payload_path 指向笔记，payload hash 是规范化正文的 hash；有附件时是附件原始字节的 hash。缺失附件只影响该材料的快照读取和发布，不阻止明确清理其笔记。
+List 根据 frontmatter 中的 ID 识别登记笔记，允许 Inbox 内除附件目录外的任意位置；重复 ID 报错。普通未登记文件不构成损坏。Show 返回笔记正文、元数据与附件的安全路径，不写回文件。
 
-Clean 接受明确 ID 或 `--processed`。明确 ID 可选 pending/processed，批量选择仅取 processed；必须先完成全部笔记的路径、文件类型、重复 ID 与链接安全预检。真实删除要求 `--yes`。不检查旧哈希，不删除父目录，也不删除可能共享或已修改的附件。删除活动计划输入后，apply 因输入缺失而拒绝。
+Clean 接受明确 ID 或 `--processed`。明确 ID 可选 pending/processed，批量选择仅取 processed；先完成全部笔记的路径、文件类型与重复 ID 预检。真实删除要求 `--yes`。不删除父目录，也不删除可能共享的附件。批量 Clean 先把选定笔记 rename 到同文件系统的临时目录，中途失败按相反顺序移回，全部成功后删除临时目录。它不写 Knowledge 或索引。
 
-批量 Clean 先把明确选定的笔记文件 rename 到同文件系统事务目录；中途失败按相反顺序 rename 回去；全部移动成功后删除事务目录。它不写 Knowledge 或索引。
+## 6. Knowledge
 
-## 6. Knowledge 与声明式治理
+### 6.1 文件格式
 
-Knowledge frontmatter 包含 `know_` ID、type、title、published 状态、published_at、updated_at、content_hash、governance_version、lineage、可选 attachments、通用用户属性和未知扩展属性。category、description、lifecycle 及所有类型专属属性均由当前内容包声明，不属于 Core 固定字段。
+Knowledge 是带 YAML frontmatter 的 Markdown。CLI 生成并维护的字段只有：
 
-lineage 每项保存 Inbox ID、发布时 payload hash、source 和 captured_at。运行时不会查找 Inbox 来验证 Knowledge。
+- `id`：`know_` 开头的稳定 ID，创建时生成；
+- `published_at`、`updated_at`；
+- `inbox_ids`：可选，来源 Inbox ID 列表；
+- `attachments`：可选，随文档复制的附件相对路径列表。
 
-每个 target 自动复制其引用的 Inbox 原始附件到该 Knowledge Markdown 相邻的 `.assets/` 目录；同一 Inbox 被多个 target 使用时各自保存副本。attachments 逐项记录来源 Inbox ID、原文件名、相对路径、字节数与 SHA-256。更新 target 保留已有附件并校验其字节，新增附件不得覆盖已有副本。Knowledge 的读取、查询、索引和诊断需验证已声明附件的规范路径、文件类型、链接数、大小与哈希；清理 Inbox 不影响这些副本。
+`title` 与 `type` 必填；`category`、`description`、`aliases`、`tags`、生命周期与关系字段由内容包声明；其他用户属性原样保留。
 
-通用治理执行器按内容包数据完成：type/category membership、公共和类型字段规则、H1、未解析模板标记、脚注完整性、稳定 ID 关系与 reciprocal 关系校验。未知用户属性必须在 draft、Promotion、索引、query/show 全链路往返保留。
+### 6.2 规则评估
 
-关系语义仅依赖稳定 Knowledge ID。路径、标题和 wikilink 不参与权威关系。重复 ID、Knowledge 路径漂移或关系目标不一致必须失败，禁止猜测或自动修复。生命周期评估按内容包声明生成 inactive、disputed、时间有效性和复核 warning；Core 不认识任何内容包状态值。
+内容包规则由 `internal/governance` 统一评估为 warning：未知 category 或 type、字段类型或枚举不符、条件必填缺失、标题与首个 H1 不一致、残留模板变量或 `llm-wiki:prompt` 提示、脚注不完整、关系目标不存在或 reciprocal 不对称。warning 出现在 `publish --dry-run` 预览和 `doctor` 中，由人决定是否修改。
 
-## 7. Promotion
+只有会让文件无法读取或无法引用的情况才是错误：frontmatter 无法解析、缺少 `title` 或 `type`、`type` 不是安全的目录名、ID 格式错误、ID 重复。
 
-### 7.1 Manifest 与 Plan
+### 6.3 关系与生命周期
 
-Manifest 包含：
+关系只用稳定 Knowledge ID，路径、标题和 wikilink 不参与。生命周期按内容包声明计算失效、争议、未生效、已过期和复核到期；默认检索排除失效、未生效与已过期的知识，`--include-inactive` 查看全部。Core 不认识具体状态值。
 
-- Inbox ID、预期 payload hash、完整 item file hash、consume 标记；
-- 每个 target 的 create/update、draft_file、lineage Inbox 集合；
-- update 的 Knowledge ID、正文基线 hash 和完整文件基线 hash；
-- 可选 create Knowledge ID 与目标路径；内置 Workflow 使用 `template create` 返回的 CLI 生成 ID，以支持同计划 reciprocal 关系。
+### 6.4 附件
 
-冻结 Plan 额外绑定内容包 name、version、governance version 与规范策略 hash；同版本策略内容漂移也必须使 apply 失败并标记 stale。target 的 `attachments` 缺省、为 null 或为空数组均表示本次没有新增附件；只要 Inbox 引用了独立原始附件，Apply 仍要求冻结目标声明并保存相应附件，不能因缺省字段跳过。
+草稿通过 `inbox_ids` 声明来源。发布时，来源 Inbox 引用的原始附件复制到文档相邻的 `<slug>--<id>.assets/<inbox-id>/`，相对路径写入 `attachments`。同一 Inbox 被多篇文档引用时各自保存副本。清理 Inbox 不影响这些副本。
 
-Create draft 必须显式提供内容包允许的 type；Core 不猜测默认类型。`template create` 为 Knowledge 草稿返回一个 `proposed_knowledge_id`，该 ID 尚未写入事实或保留，但由 CLI 使用加密随机源生成，Plan 会再次校验格式、唯一性和目标冲突；manifest 未提供时 Plan 仍可生成 ID。Plan 先校验内容包版本、全部 Inbox、draft、Knowledge baseline、已有附件、声明式治理、关系、路径和重复目标。然后生成 `prm_` ID，将最终渲染文件和本次新增附件复制到 Promotion 的 `files/`，diff 列出全部 target 与附件的路径、大小和哈希，并以规范 plan JSON 的 SHA-256 作为 plan hash 写入 state。
-
-状态机固定为：
+## 7. 发布
 
 ```text
-planned -> applied
-        -> rejected
-        -> stale
+llm-wiki publish <draft.md>... [--dry-run]
 ```
 
-Plan 不写 Knowledge、不修改 Inbox、不更新索引。创建后 Apply 不再读取工作草稿。
+草稿是 `knowledge/` 外的 Markdown 文件。没有 `id` 的草稿新建一篇知识；`id` 指向已有知识时更新该文件。
 
-查询活动 Promotion 时，先校验每份记录的 state 与冻结 plan 文件哈希；只有 `planned` 状态才按当前 Plan Schema 完整解码。已应用、已拒绝或已失效的历史 plan 不参与 Inbox 活动占用判断。`promote reject` 的真实执行只允许在独占写锁内将哈希匹配的 `planned` 记录改为 `rejected`，即使其 plan 已不符合当前 Schema；它不解析 plan、不写 Inbox 或 Knowledge。`promote diff/apply` 始终严格拒绝不符合当前 Schema 的 plan。
+### 7.1 预览与确认
 
-### 7.2 Diff、批准与 Apply 预检
+`--dry-run` 返回每篇草稿的操作类型（create/update）、目标路径、完整内容（create）或与当前文件的 diff（update）、待复制的附件和 warning，不写任何文件。AI 把预览完整展示给人；人明确确认后，AI 用相同参数去掉 `--dry-run` 执行。预览与执行复用同一套目标解析逻辑；新建预览中的 ID 只用于展示，真实发布时重新生成，路径中的 slug 与目录不变。
 
-Diff 返回冻结完整 diff 与 plan hash。人工批准对象是 promotion ID、完整 diff 和 plan hash。Apply 必须显式传入 `--approve <plan-hash>`；缺少或不一致直接冲突。
+### 7.2 写入
 
-Apply 在实例独占写锁内重新验证 state/plan、内容包 identity 与策略 hash、Inbox hash、Knowledge 与已有附件 baseline、全部冻结文件 hash、声明式治理、规范路径和跨目标关系。任一漂移将 Promotion 标记 stale，Knowledge 与 Inbox 零写入。
+真实执行在实例独占写锁内进行：
 
-### 7.3 多文件事实事务
+1. 预检全部草稿：frontmatter 可解析、必填字段齐全、目标路径安全、更新目标存在、来源 Inbox 与附件可读。任一失败则零写入。
+2. 逐篇写入：先复制附件；更新时把当前文件复制到 `.llm-wiki/history/<id>/<UTC 时间戳>.md`（同一秒重复时追加序号）；再原子写入知识文件。新建时生成 ID 与路径，更新时路径保持不变。
+3. 把来源 Inbox 标记为 processed 并记录 Knowledge ID。
+4. 增量更新索引；索引失败只产生 warning，不回滚已写入的知识。
 
-真实 Apply 生成 `op_` journal。journal 枚举全部 Knowledge target、新附件、被 consume Inbox 的当前笔记路径和 Promotion `state.json`，记录 staged file、backup、new hash 和是否原本存在。
+多篇草稿逐个原子写入，不做跨文件事务。中途失败时，响应列出已写入和未写入的草稿；更新会留下历史版本，可以安全重试。
 
-```text
-prepared -> files_committed -> complete
-```
+改名、移动、删除知识由人直接操作。AI 让知识失效时，通过发布更新生命周期字段，不删除文件。
 
-任何新的实例写操作开始前必须先恢复或拒绝未完成事务。恢复以文件为准，禁止用 SQLite 覆盖事实文件。prepared 恢复只在当前文件等于 backup 或 new hash 时回滚；外部漂移拒绝恢复。files_committed 恢复以已提交文件为准，校验全部 new hash，重建索引后 complete。索引失败不会回滚 Knowledge 或 processed 状态。
+## 8. 检索与索引
 
-`promote apply` 的 JSON 结果返回 `transaction_state`。dry-run 为 `preview`；事实文件提交后为 `files_committed`；索引更新与 journal 完成后为 `complete`。调用方必须保留 warning，禁止把 `files_committed` 报告为全流程完成。
+索引只包含 Knowledge 的文档、chunk、FTS 全文索引与完整元数据，可随时删除重建，不保存无法从 Markdown 恢复的数据，也不包含 Inbox。
 
-## 8. 查询与索引
-
-索引 schema 只含 Knowledge documents、files、chunks、FTS、完整可回读 metadata 和可重建 metadata；不含 Inbox 文档、正文或生命周期唯一数据。
-
-Rebuild 在 runtime 同文件系统创建临时 SQLite，完整扫描、验证 Knowledge 与内容包策略，再原子替换。Update 从 Knowledge 文件集合推导 added/changed/deleted；schema、tokenizer、planner、wiki ID 或内容包 identity 不匹配时完整重建。
-
-`inbox show` 读取当前材料并返回安全 payload path、当前 payload hash 和完整 item hash；这些值只在 Promotion 中成为不可漂移的基线。`show` 返回经回读验证的正文、content hash 与当前完整 file hash；Workflow 只使用这些值构造更新 baseline。
-
-索引时由通用生命周期声明计算静态 `retrieval_active` 和可选生效/失效时间边界；默认查询按当前时间筛选这些派生列，`--include-inactive` 可用于审计。category、type 和扩展元数据完整存入 `metadata_json`，不受固定枚举限制。
+`query` 与 `list` 读取前按路径、大小和修改时间比较 Knowledge 文件与索引记录，发现新增、修改或删除时自动增量更新索引；无法解析或 ID 重复的文件跳过并返回 warning，不影响其他文档。拿不到写锁时使用现有索引并返回 warning。索引 schema、分词器、查询规划或内容包变化时自动完整重建。`index rebuild` 在临时数据库完整构建后原子替换。
 
 Query 流程：
 
-1. 校验 index schema、tokenizer、planner、wiki ID 与内容包 identity；
-2. 比较索引与 Knowledge 完整文件集合及 file hash；
-3. FTS 返回候选；
-4. 按 candidate path 回读 Markdown；
-5. 校验 ID、规范路径、file hash、content hash、chunk hash、行边界与当前内容包策略；
-6. 返回证据、完整 Knowledge metadata 和通用生命周期评估。
+1. 规范化问题，去掉问句词；
+2. 严格匹配：FTS5 加 simple 中文分词，按标题、属性、小标题、正文加权排序；
+3. 结果不足时放宽为中文两字词与英文单词的任意匹配；
+4. 按生命周期过滤；
+5. 返回命中片段、行号与元数据。
 
-索引快照与 Knowledge 不一致时 Query 失败，不自动更新或修复索引。Inbox 永远不进入上述扫描或候选流程。
+`show` 直接读取 Markdown，返回全文、元数据与生命周期判断。`list` 返回全部有效知识的 ID、标题、类型、路径、别名、标签、更新时间，以及内容包声明的属性（如描述、分类），作为 AI 的目录入口；`--include-inactive` 包含失效知识。
 
 ## 9. CLI、模板与 Workflow
-
-命令面保持：
 
 ```text
 init, locate, status, doctor, update
 inbox add|list|show|clean
-promote plan|diff|apply|reject
-query, show
+publish
+query, show, list
 index status|update|rebuild
 template list|show|create|upgrade
 skill status|install|update|uninstall
 ```
 
-JSON stdout 恰好一个对象；warnings 与 affected_files 永远是数组。诊断写 stderr。JSON 自动关闭颜色与交互。`--no-interactive` 不等待任何输入；只有显式 `inbox add -` 读取 stdin。dry-run 不写文件，不创建 Vault、锁、Promotion、事务、索引、注册或 Skill 文件；预览与真实执行复用同一目标解析逻辑。
+JSON stdout 恰好一个对象；warnings 与 affected_files 永远是数组。诊断写 stderr。JSON 模式自动关闭颜色与交互。`--no-interactive` 不等待任何输入；只有显式 `inbox add -` 读取 stdin。dry-run 不写文件，不创建 Vault、锁、索引、注册或 Skill 文件；预览与真实执行复用同一目标解析逻辑。
 
-`update` 是独立的 CLI 自升级用例，不解析或写入 Vault。它定位并解析当前真实可执行文件，限定 macOS/Linux 与 `llm-wiki` 文件名，通过受限 HTTPS 请求下载公开 `main` 的 `install.sh`，限制响应大小并校验 shell 入口和 NUL，然后在 `0700` 临时目录执行。安装器失败时现有二进制保持不变；成功后必须再次执行目标二进制并校验语义版本。JSON 返回 `check|current|updated`、前后版本、规范路径和 dry-run；dry-run 不访问网络或创建临时文件。
+`doctor` 报告配置、内容包、Inbox 与 Knowledge 的错误和 warning，以及索引状态；只有第 6.2 节列出的错误使其不健康。
 
-内容模板只从已安装内容包的 `templates/` 目录或所选内嵌包的 manifest 发现，不直接引用 personal 路径。模板安装/升级只管理 manifest 声明文件，不写 Inbox 或 Knowledge。
+`update` 是独立的 CLI 自升级用例，不解析或写入 Vault。它定位并解析当前真实可执行文件，限定 macOS/Linux 与 `llm-wiki` 文件名，通过受限 HTTPS 请求下载公开 `main` 的 `install.sh`，限制响应大小并校验 shell 入口和 NUL，然后在 `0700` 临时目录执行。安装器失败时现有二进制保持不变；成功后再次执行目标二进制并校验语义版本。JSON 返回 `check|current|updated`、前后版本、规范路径和 dry-run；dry-run 不访问网络或创建临时文件。
 
-Vault 必须包含 Capture、Organize、Publish、Maintain、Query 五个可执行 Workflow。Workflow 负责语义判断；Publish 和 Maintain 只能通过 Promotion 写事实。Add/Query Skill 读取对应 Workflow，仍只把 CLI 当安全底座。
+内容模板只从已安装内容包的 `templates/` 目录或所选内嵌包的 manifest 发现，不直接引用 personal 路径。模板安装与升级只管理 manifest 声明的文件，不写 Inbox 或 Knowledge。
+
+Vault 包含 Capture（保存）、Organize（整理并发布）、Maintain（检查与修正）、Query（查询）四个 Workflow。Organize 与 Maintain 写入 Knowledge 时都必须先预览、取得人的确认，再发布。Add/Query Skill 读取对应 Workflow，把 CLI 当作安全底座。
 
 Skill client 名固定为 `codex` 与 `claude-code`。Codex 个人目标是 `~/.agents/skills`，并包含 `agents/openai.yaml`；Claude Code 个人目标按 Agent Skills 契约使用 `~/.claude/skills`，只安装跨客户端 Skill 文件。每个 client 在自己的目标内维护独立 manifest、锁、所有权哈希、冲突保护和安装/更新/卸载生命周期。`init --install-skill --skill-client <client>` 只安装显式选择的一个 client。
 
@@ -219,9 +202,9 @@ Skill client 名固定为 `codex` 与 `claude-code`。Codex 个人目标是 `~/.
 
 安装器不提升权限、不修改 shell 配置，默认目标是 `~/.local/bin/llm-wiki`。普通 Vault 运行时不依赖外部 SQLite、解释器、MCP、常驻服务或网络服务；只有显式 `update` 需要公开 HTTPS、POSIX shell 以及源码构建工具链。
 
-- 所有目标通过 filepath canonicalization、root containment 和逐组件 symlink 检查；不使用字符串前缀判断 containment。
+- 所有写入目标通过 filepath 规范化、root containment 和逐组件 symlink 检查；不使用字符串前缀判断包含关系。
 - 受管文件拒绝多重 hardlink、非普通文件和大小超限。
-- CLI 写操作在首次持久化前完成全量预检并持有独占锁。
-- 私有目录默认 0700，受管文件默认 0600，保留更严格权限。
-- 错误、journal、Promotion state、日志和 SQLite 不保存 Inbox/Knowledge 正文、查询全文、token 或密钥。
+- CLI 写操作在首次持久化前完成全量预检并持有独占锁；单文件写入一律原子替换。
+- 私有目录默认 0700，受管文件默认 0600，保留更严格的权限。
+- 错误和日志不记录正文、查询全文、token 或密钥；SQLite 只保存可从 Knowledge 重建的内容。
 - 删除只作用于已经解析并验证的具体 Inbox 笔记文件，禁止递归删除其父目录或附件。

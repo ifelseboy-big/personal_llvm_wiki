@@ -7,9 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"llm-wiki/internal/governance"
 	"llm-wiki/internal/inbox"
-	"llm-wiki/internal/promote"
 	"llm-wiki/internal/vault"
 )
 
@@ -30,13 +28,6 @@ func newInboxAddCommand(rt *Runtime) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := governance.Load(cfg); err != nil {
-				return E("CONTENT_PACK_INVALID", "cannot load the instance-bound content pack", ExitValidation, err)
-			}
-			recoveryWarnings, err := recoverIfNeeded(cfg, rt.DryRun)
-			if err != nil {
-				return err
-			}
 			input := ""
 			if len(args) == 1 {
 				input = args[0]
@@ -54,7 +45,7 @@ func newInboxAddCommand(rt *Runtime) *cobra.Command {
 				}
 				return E(code, "cannot add inbox material", exit, err)
 			}
-			warnings := recoveryWarnings
+			warnings := []string{}
 			if allowSensitive {
 				warnings = append(warnings, "sensitive-file protection was explicitly overridden")
 			}
@@ -95,10 +86,6 @@ func newInboxListCommand(rt *Runtime) *cobra.Command {
 				return err
 			}
 			docs, problems := inbox.List(cfg, status)
-			active, activeErr := promote.ActiveInboxIDs(cfg)
-			if activeErr != nil {
-				return E("PROMOTION_READ_FAILED", "cannot inspect active promotions", ExitValidation, activeErr)
-			}
 			warnings := []string{}
 			for _, problem := range problems {
 				warnings = append(warnings, problem.Error())
@@ -106,18 +93,16 @@ func newInboxListCommand(rt *Runtime) *cobra.Command {
 			items := make([]map[string]any, 0, len(docs))
 			for _, doc := range docs {
 				rel, _ := filepath.Rel(cfg.Root, doc.Path)
-				if err := inbox.Snapshot(cfg, doc); err != nil {
-					warnings = append(warnings, "cannot read inbox attachment "+doc.Metadata.ID+": "+err.Error())
-				}
 				payloadRel := ""
-				if doc.PayloadPath != "" {
-					payloadRel, _ = filepath.Rel(cfg.Root, doc.PayloadPath)
+				if payload, payloadErr := inbox.PayloadPath(cfg, doc); payloadErr != nil {
+					warnings = append(warnings, "cannot resolve inbox attachment "+doc.Metadata.ID+": "+payloadErr.Error())
+				} else {
+					payloadRel, _ = filepath.Rel(cfg.Root, payload)
 				}
 				items = append(items, map[string]any{
 					"id": doc.Metadata.ID, "title": doc.Metadata.Title, "status": doc.Metadata.Status,
 					"path": filepath.ToSlash(rel), "captured_at": doc.Metadata.CapturedAt,
-					"item_hash": doc.FileHash, "payload_path": filepath.ToSlash(payloadRel),
-					"payload_hash": doc.PayloadHash, "active_promotion": active[doc.Metadata.ID],
+					"payload_path": filepath.ToSlash(payloadRel),
 				})
 			}
 			return rt.Success("inbox.list", ref, map[string]any{"items": items, "count": len(items), "status": status}, warnings, nil)
@@ -149,7 +134,6 @@ func newInboxShowCommand(rt *Runtime) *cobra.Command {
 			}
 			return rt.Success("inbox.show", ref, map[string]any{
 				"path": filepath.ToSlash(rel), "payload_path": filepath.ToSlash(payloadRel),
-				"item_hash": doc.FileHash, "payload_hash": doc.PayloadHash,
 				"metadata": doc.Metadata, "body": string(doc.Body),
 			}, nil, nil)
 		},
@@ -165,13 +149,6 @@ func newInboxCleanCommand(rt *Runtime) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := governance.Load(cfg); err != nil {
-				return E("CONTENT_PACK_INVALID", "cannot load the instance-bound content pack", ExitValidation, err)
-			}
-			recoveryWarnings, err := recoverIfNeeded(cfg, rt.DryRun)
-			if err != nil {
-				return err
-			}
 			result, err := inbox.Clean(cfg, inbox.CleanOptions{
 				IDs: args, Processed: processed, Yes: yes, DryRun: rt.DryRun,
 			})
@@ -182,7 +159,7 @@ func newInboxCleanCommand(rt *Runtime) *cobra.Command {
 				}
 				return E(code, "cannot clean inbox items", exit, err)
 			}
-			return rt.Success("inbox.clean", ref, result, recoveryWarnings, result.Paths)
+			return rt.Success("inbox.clean", ref, result, nil, result.Paths)
 		},
 	}
 	cmd.Flags().BoolVar(&processed, "processed", false, "select every processed inbox item")
